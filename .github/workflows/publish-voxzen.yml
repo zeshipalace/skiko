@@ -30,6 +30,7 @@ on:
           - windows-dry-run
           - windows
           - portable
+          - macos-recovery
 
 permissions:
   contents: read
@@ -197,9 +198,10 @@ jobs:
 
   publish-macos:
     needs: verify-ios
-    if: inputs.scope == 'all' || inputs.scope == 'portable'
+    # 恢复模式仅补发缺失的 Apple 构件，发布前在同一个 runner 验证 iOS KLIB
+    if: ${{ !cancelled() && (inputs.scope == 'macos-recovery' || ((inputs.scope == 'all' || inputs.scope == 'portable') && needs.verify-ios.result == 'success')) }}
     name: 'Publish macOS runtimes'
-    runs-on: macos-26
+    runs-on: ${{ inputs.scope == 'macos-recovery' && 'xcode-27' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
         name: 'Check out code'
