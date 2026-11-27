@@ -8,6 +8,16 @@ import tempfile
 import zipfile
 
 
+# Skiko 0.156.1 embeds the coreDependencies archives individually on iOS.
+SKIA_ARCHIVES = (
+    'libskia.a', 'libskia_ganesh_ext.a', 'libsvg.a', 'libskparagraph.a',
+    'libskshaper.a', 'libskunicode_core.a', 'libskunicode_icu.a', 'libicu.a',
+    'libharfbuzz.a', 'libskresources.a', 'libpng.a', 'libjpeg.a',
+    'libwebp.a', 'libwebp_sse41.a', 'libzlib.a', 'libexpat.a',
+    'libpiex.a', 'libdng_sdk.a',
+)
+
+
 def verify(repository: Path, version: str, module: str, suffix: str, target: str, native_target: str) -> None:
     artifact = f'{module}-{suffix}'
     directory = repository / 'org' / 'jetbrains' / 'skiko' / artifact / version
@@ -16,9 +26,8 @@ def verify(repository: Path, version: str, module: str, suffix: str, target: str
         raise SystemExit(f'{artifact}: missing main KLIB {archive}')
     with zipfile.ZipFile(archive) as klib:
         prefix = f'default/targets/{target}/included/'
-        libraries = ['libskia_static.a', f'{module}-native-bridges-{native_target}-arm64.a']
         with tempfile.TemporaryDirectory(prefix='skiko-ios-verify-') as tmp:
-            for name in libraries:
+            for name in (*SKIA_ARCHIVES, f'{module}-native-bridges-{native_target}-arm64.a'):
                 try:
                     contents = klib.read(prefix + name)
                 except KeyError:
