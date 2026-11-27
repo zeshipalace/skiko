@@ -4,8 +4,8 @@
 
 ## 分支与版本
 
-- 维护分支:`voxzen`,已合并上游 `master` 至 `8f09bee48`(2026-10-09),使用 Skia `m155-3945378c4a` 与 Kotlin `2.4.20`
-- 版本号:`skiko/gradle.properties` 的 `deploy.version`,当前为 `0.155.0-voxzen.1`,规则 `0.155.0-voxzen.N`;主版本跟随 Skia milestone,N 为 Voxzen 发布序号
+- 维护分支 `voxzen` 已合入上游 Skiko `v0.156.1`（`16bca5bed`），使用 Skia `m156-6416302ae5` 和 Kotlin `2.4.20`。[Skiko 发布记录](https://github.com/JetBrains/skiko/releases/tag/v0.156.1)
+- `skiko/gradle.properties` 的 `deploy.version` 为 `0.156.1-voxzen.1`。前缀使用上游 Skiko 的完整版本号，后缀为该版本的 fork 发布序号
 - 补丁栈(在基点之上):
   - Swing frame pacing 已采用上游正式合入的 PR [#1282](https://github.com/JetBrains/skiko/pull/1282),替换此前 cherry-pick 的草案实现,仍通过 `skiko.swing.frame.pacing` 启用
   - Linux GLX 上下文按窗口实际 Visual 创建(voxzen.2):`renderer.cc` 的 `createContext` 新增 window 参数,先 `XGetWindowAttributes` 取窗口 Visual,再在 `glXGetFBConfigs` 中按 `GLX_VISUAL_ID` 匹配 FBConfig 用 `glXCreateNewContext` 建上下文;失败回退原 `glXChooseVisual` 路径。修复 KDE Wayland(XWayland)下 OpenGL 透明窗口全透明(CMP-6639;`glXChooseVisual` 选到 24 位 Visual 而 AWT 透明窗口用 32 位 ARGB,`glXMakeCurrent` 不报错但 alpha 通道全 0)
@@ -29,13 +29,15 @@
 
 ### CMP 兼容性
 
-当前分支跟随 master(0.155.x 线);此前 0.152.x 同步时已实测与 CMP 1.12.0 **二进制不兼容**:
+Compose Multiplatform `1.13.0-rc01` 的 `ui-graphics-desktop` 依赖 `org.jetbrains.skiko:skiko-awt:0.156.1`，与当前 fork 的上游基线一致。[Compose 发布 POM](https://repo.maven.apache.org/maven2/org/jetbrains/compose/ui/ui-graphics-desktop/1.13.0-rc01/ui-graphics-desktop-1.13.0-rc01.pom)
+
+Windows x64 已用该版本发布的 `ui-skiko-desktop` 将 fork 分配的 `Bitmap` 转为 Compose `ImageBitmap`，并通过 `readPixels` 核对了像素值
+
+此前在 Skiko 0.152.x 上验证过 CMP 1.12.0 的二进制兼容性问题
 
 - `org.jetbrains.skia.FontMetrics`、`FontStyle` 等已改为 Kotlin value class,实例方法全部变成名称混淆的静态 `-impl` 方法(如 `getAscent-impl([F)`),CMP 1.12.0 的 ui-text/ui-graphics 编译期绑定旧签名 → 运行时 `NoSuchMethodError`,且无法用 shim 桥接(擦除签名完全不同)
 - `RenderNodeContext.<init>(Z)V` 变为 `(ZZ)V`
 - master 还包含 AWT 渲染栈重构(#1234、#1273)与 Skia m150→m152 升级
-
-因此 Voxzen 应同时升级到基于 skiko ≥ 0.152 的 CMP 版本,不能把当前产物与 CMP 1.12.0 混用。
 
 ### 0.155.0-voxzen.1 上游同步
 
@@ -100,9 +102,9 @@ Voxzen Windows 配置使用 `8M`,其它调用方仍保持默认 `0`。独立预�
 
 ## 上游同步(CMP 升级时)
 
-1. 确认新版 CMP 锁定的 skiko 版本(查 `org.jetbrains.compose.desktop:desktop-jvm-<os>` 的 POM)
-2. `git fetch upstream`,`git merge upstream/master`,解决冲突并把 Voxzen 补丁迁移到上游的新结构
-3. `deploy.version` 改为对应的新版本系(如 `0.153.0-voxzen.1`)
+1. 从目标 CMP 版本的 `org.jetbrains.compose.ui:ui-graphics-desktop` 发布 POM 核对 `org.jetbrains.skiko:skiko-awt` 的版本
+2. 获取并合入 JetBrains/skiko 对应的 `v<版本>` 发布标签，核对 fork 补丁在该版本上的实现
+3. 将 `deploy.version` 更新为对应的 fork 版本号（如 `0.156.1-voxzen.1`）
 4. 重新走一遍「本地验证 → 发布」流程
 5. **注意**:CMP 若跨到 skiko ≥ 0.151,先确认新 CMP 是否已适配 value class 化的 `FontMetrics`/`FontStyle`(CMP 官方发布会自带适配,无需担心;只有自组「新 skiko + 旧 CMP」才会踩坑)
 
