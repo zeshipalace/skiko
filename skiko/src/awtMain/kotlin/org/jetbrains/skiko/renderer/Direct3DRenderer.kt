@@ -38,6 +38,7 @@ internal class Direct3DRenderer(
         }
 
     private var adapter = 0L
+    private val compositionTargetHandle: Long
     val adapterName: String
     val adapterMemorySize: Long
 
@@ -53,7 +54,7 @@ internal class Direct3DRenderer(
         // visible region. During a fast grow this can expose the top-level Acrylic background at the right/bottom
         // edge even though the swap-chain buffer already has the new size. A fill-window synchronous layer can bind
         // its visual directly to the top-level HWND and avoid that independent child clipping boundary.
-        val compositionTargetHandle = if (layer.transparency && synchronousLiveResizeRequested) {
+        compositionTargetHandle = if (layer.transparency && synchronousLiveResizeRequested) {
             layer.windowHandle
         } else {
             layer.contentHandle
@@ -74,6 +75,8 @@ internal class Direct3DRenderer(
             )
         }
     }
+
+    fun isHostWindowNonLayered(): Boolean = isNonLayeredWindow(compositionTargetHandle)
 
     override val renderInfo: String
         get() = renderInfoHeader(layer.renderApi) +
@@ -437,6 +440,7 @@ internal class Direct3DRenderer(
         }
     }
 
+    private external fun isNonLayeredWindow(windowHandle: Long): Boolean
     private external fun chooseAdapter(adapterPriority: Int): Long
     private external fun createDirectXDevice(
         adapter: Long,

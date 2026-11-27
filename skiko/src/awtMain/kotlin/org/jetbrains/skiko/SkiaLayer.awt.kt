@@ -7,6 +7,7 @@ import kotlinx.coroutines.launch
 import org.jetbrains.skia.*
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skiko.internal.fastForEach
+import org.jetbrains.skiko.renderer.Direct3DRenderer
 import org.jetbrains.skiko.renderer.FrameDriver
 import org.jetbrains.skiko.renderer.RenderApiFallbackManager
 import java.awt.*
@@ -483,6 +484,11 @@ actual open class SkiaLayer internal constructor(
         // because it sets the window background to a non-transparent color (`null` resets it to SystemColor(7))
         val isBackedLayerTransparent = backedLayer.background.let { (it == null) || (it.alpha == 0) }
         if (!transparency || !isBackedLayerTransparent) return
+
+        // DirectComposition transparency is independent of the host's layered-window style.
+        if ((frameDriver?.renderer as? Direct3DRenderer)?.isHostWindowNonLayered() == true) {
+            return
+        }
 
         // Fill the background with an almost transparent color
         g.color = AlmostTransparentColor

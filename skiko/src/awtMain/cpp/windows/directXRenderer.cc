@@ -846,6 +846,22 @@ extern "C"
         return 0;
     }
 
+    JNIEXPORT jboolean JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_isNonLayeredWindow(
+        JNIEnv*, jobject, jlong windowHandle
+    ) {
+        const HWND window = GetAncestor(fromJavaPointer<HWND>(windowHandle), GA_ROOT);
+        if (window == nullptr) {
+            return JNI_FALSE;
+        }
+
+        SetLastError(ERROR_SUCCESS);
+        const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (style == 0 && GetLastError() != ERROR_SUCCESS) {
+            return JNI_FALSE;
+        }
+        return (style & WS_EX_LAYERED) == 0;
+    }
+
     JNIEXPORT jlong JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_createDirectXDevice(
         JNIEnv *env, jobject renderer, jlong adapterPtr, jlong contentHandle, jlong compositionTargetHandle,
         jboolean transparency) {
