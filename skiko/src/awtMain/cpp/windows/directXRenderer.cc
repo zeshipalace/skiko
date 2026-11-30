@@ -396,8 +396,12 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
             s->hasAppliedChildSize = true;
         }
         if (s->liveResizeEngaged) {
-            // AWT can leave a stale child region during live resize, causing visual artifacts.
-            SetWindowRgn(hWnd, nullptr, FALSE);
+            // Clear a stale AWT clip. SetWindowRgn sends WM_WINDOWPOSCHANGED itself,
+            // so clearing an already unrestricted child would re-enter this handler.
+            RECT bounds;
+            if (GetWindowRgnBox(hWnd, &bounds) != ERROR) {
+                SetWindowRgn(hWnd, nullptr, FALSE);
+            }
         }
     }
     return result;

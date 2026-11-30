@@ -5,8 +5,9 @@
 ## 分支与版本
 
 - 维护分支 `voxzen` 已合入上游 Skiko `v0.156.1`（`16bca5bed`），使用 Skia `m156-6416302ae5` 和 Kotlin `2.4.20`。[Skiko 发布记录](https://github.com/JetBrains/skiko/releases/tag/v0.156.1)
-- `skiko/gradle.properties` 的 `deploy.version` 为 `0.156.1-voxzen.2`。前缀使用上游 Skiko 的完整版本号，后缀为该版本的 fork 发布序号
+- `skiko/gradle.properties` 的 `deploy.version` 为 `0.156.1-voxzen.3`。前缀使用上游 Skiko 的完整版本号，后缀为该版本的 fork 发布序号
 - 补丁栈(在基点之上):
+  - Windows Direct3D 同步缩放（`0.156.1-voxzen.3`）仅在 AWT 子窗口有裁剪区域时调用 `SetWindowRgn`，避免清除裁剪时反复触发 `WM_WINDOWPOSCHANGED`，拖动边缘时继续同步绘制内容
   - Swing frame pacing 已采用上游正式合入的 PR [#1282](https://github.com/JetBrains/skiko/pull/1282),替换此前 cherry-pick 的草案实现,仍通过 `skiko.swing.frame.pacing` 启用
   - Linux GLX 上下文按窗口实际 Visual 创建(voxzen.2):`renderer.cc` 的 `createContext` 新增 window 参数,先 `XGetWindowAttributes` 取窗口 Visual,再在 `glXGetFBConfigs` 中按 `GLX_VISUAL_ID` 匹配 FBConfig 用 `glXCreateNewContext` 建上下文;失败回退原 `glXChooseVisual` 路径。修复 KDE Wayland(XWayland)下 OpenGL 透明窗口全透明(CMP-6639;`glXChooseVisual` 选到 24 位 Visual 而 AWT 透明窗口用 32 位 ARGB,`glXMakeCurrent` 不报错但 alpha 通道全 0)
   - Windows Direct3D 同步缩放兼容透明合成(voxzen.2):透明层继续为 `CreateSwapChainForComposition` 使用其强制要求的 `DXGI_SCALING_STRETCH`,避免 `DXGI_SCALING_NONE` 创建失败后回退到不透明 HWND 交换链,保留 Acrylic/Mica 等 DWM 背景材质
