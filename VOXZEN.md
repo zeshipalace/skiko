@@ -30,7 +30,7 @@
 
 ### CMP 兼容性
 
-Compose Multiplatform `1.13.0-rc01` 的 `ui-graphics-desktop` 依赖 `org.jetbrains.skiko:skiko-awt:0.156.1`，与当前 fork 的上游基线一致。[Compose 发布 POM](https://repo.maven.apache.org/maven2/org/jetbrains/compose/ui/ui-graphics-desktop/1.13.0-rc01/ui-graphics-desktop-1.13.0-rc01.pom)
+Compose Multiplatform `1.13.0` 的 `ui-graphics-desktop` 依赖 `org.jetbrains.skiko:skiko-awt:0.156.1`，与当前 fork 的上游基线一致。[Compose 发布 POM](https://repo.maven.apache.org/maven2/org/jetbrains/compose/ui/ui-graphics-desktop/1.13.0/ui-graphics-desktop-1.13.0.pom)
 
 Windows x64 已用该版本发布的 `ui-skiko-desktop` 将 fork 分配的 `Bitmap` 转为 Compose `ImageBitmap`，并通过 `readPixels` 核对了像素值
 
