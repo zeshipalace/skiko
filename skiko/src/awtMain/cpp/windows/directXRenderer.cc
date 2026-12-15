@@ -42,7 +42,7 @@ public:
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcDevice;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcVisual;
-    uint64_t fenceValues[BuffersCount];
+    uint64_t lastSubmittedFence = 0;
     HANDLE fenceEvent = NULL;
     HANDLE frameLatencyWaitableObject = NULL;
     // Protected by the renderer's drawLock. A discarded proposal did not queue a Present,
@@ -50,7 +50,25 @@ public:
     bool frameLatencyAcquired = false;
     UINT frameLatency = 1;
     UINT swapChainFlags = 0;
-    unsigned int bufferIndex;
+
+    // One strictly increasing timeline for both buffers, including abandoned resize proposals.
+    // Never record a fence value that the queue has not accepted.
+    bool signalFrame() {
+        const UINT64 value = lastSubmittedFence + 1;
+        if (FAILED(queue->Signal(fence.Get(), value))) return false;
+        lastSubmittedFence = value;
+        return true;
+    }
+
+    bool waitForLastFrame() {
+        const UINT64 value = lastSubmittedFence;
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return false;
+        if (completed >= value) return true;
+        if (FAILED(fence->SetEventOnCompletion(value, fenceEvent))) return false;
+        return WaitForSingleObjectEx(fenceEvent, INFINITE, FALSE) == WAIT_OBJECT_0 &&
+            fence->GetCompletedValue() != UINT64_MAX;
+    }
 
     ~DirectXDevice()
     {
@@ -195,7 +213,9 @@ struct LiveResizeState {
     bool inSizeMoveLoop = false;    // WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE, which covers plain moves too
     bool liveResizeEngaged = false; // platform-driven frames active (engaged at loop entry, incl. plain moves)
     bool engageOnMove = false;      // engage at WM_ENTERSIZEMOVE, or only at the first actual resize step
-    std::atomic<bool> moving{false}; // written by the window thread, read by the regular render worker
+    // WM_MOVING stops during a title-bar hold, but WM_EXITSIZEMOVE only arrives on release.
+    // Allow brief gaps between position notifications before returning to normal latency.
+    std::atomic<ULONGLONG> moveActiveUntil{0};
     bool stateChangeInFlight = false; // maximize/restore geometry is being animated by the window manager
     bool deferResizeEnd = false;    // let the state-change WindowProc return before resuming the EDT scheduler
     bool sawSizingMessage = false;  // distinguishes an edge resize from a title-bar move that may end in Snap
@@ -386,7 +406,7 @@ static void javaDiscardPreparedLiveResizeFrame(LiveResizeState *s) {
 }
 
 static void beginSystemStateChange(LiveResizeState *s) {
-    s->moving = false;
+    s->moveActiveUntil = 0;
     s->pendingClientResize = false;
     s->stateChangeInFlight = true;
     s->deferResizeEnd = true;
@@ -402,7 +422,7 @@ static void driveMoveFrame(LiveResizeState *s) {
 }
 
 static void renderPendingResizeFrame(LiveResizeState *s, SIZE pendingSize) {
-    s->moving = false;
+    s->moveActiveUntil = 0;
     if (!s->liveResizeEngaged)
     {
         s->liveResizeEngaged = true;
@@ -512,7 +532,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             if (s->inSizeMoveLoop) return 1;
             break;
         case WM_ENTERSIZEMOVE: {
-            s->moving = false;
+            s->moveActiveUntil = 0;
             s->inSizeMoveLoop = true;
             s->liveResizeEngaged = false;
             s->preRenderedFrameSize = {};
@@ -541,11 +561,14 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             }
             break;
         }
-        case WM_MOVING:
-            s->moving = s->inSizeMoveLoop && !s->liveResizeEngaged && !s->stateChangeInFlight;
+        case WM_MOVING: {
+            constexpr ULONGLONG moveGraceMs = 50;
+            const bool moving = s->inSizeMoveLoop && !s->liveResizeEngaged && !s->stateChangeInFlight;
+            s->moveActiveUntil.store(moving ? GetTickCount64() + moveGraceMs : 0, std::memory_order_relaxed);
             break;
+        }
         case WM_SIZING:
-            s->moving = false;
+            s->moveActiveUntil = 0;
             s->sawSizingMessage = true;
             break;
         case WM_SYSCOMMAND: {
@@ -690,7 +713,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             }
             break;
         case WM_EXITSIZEMOVE:
-            s->moving = false;
+            s->moveActiveUntil = 0;
             // Snap may choose the maximize placement only after WM_EXITSIZEMOVE. A title-bar move therefore has
             // no state-change WINDOWPOS to detect yet, but synchronously resuming Compose here would still sit
             // between release and DWM's transition. A real edge resize emits WM_SIZING and keeps its synchronous
@@ -700,8 +723,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 if (s->deferResizeEnd) {
                     javaDiscardPreparedLiveResizeFrame(s);
                 } else {
-                    // Never abandon a prepared back buffer: the next getBufferIndex would wait for a fence value
-                    // whose Signal is issued by Present, deadlocking against the window thread meant to perform it.
+                    // Commit the last edge-resize proposal before the scheduler takes over its buffer.
                     RECT rc = {};
                     GetClientRect(hWnd, &rc);
                     s->enforcedChildSize = { rc.right - rc.left, rc.bottom - rc.top };
@@ -729,7 +751,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             break;
         case WM_DESTROY:
         case WM_NCDESTROY:
-            s->moving = false;
+            s->moveActiveUntil = 0;
             // A test failure or application close can tear the window down before the modal sizing loop emits its
             // normal exit message. Do not start further EDT round-trips from teardown geometry messages.
             s->inSizeMoveLoop = false;
@@ -1020,13 +1042,14 @@ extern "C"
         __try
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            for (int i = 0; i < BuffersCount; i++)
-            {
-                d3dDevice->fenceValues[i] = 10000;
+            if (FAILED(d3dDevice->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence)))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not create a Direct3D fence.");
+                return;
             }
-            d3dDevice->device->CreateFence(d3dDevice->fenceValues[0], D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence));
             d3dDevice->fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-            SkASSERT(d3dDevice->fenceEvent);
+            if (!d3dDevice->fenceEvent) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not create a Direct3D fence event.");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -1065,15 +1088,15 @@ extern "C"
     }
 
     // A frame-latency waitable swap chain has to be waited before rendering every frame, including the first one.
-    // This drains the preceding presentation before Skia starts modifying the next back buffer.
+    // This bounds presentation latency. A separate fence protects reuse of the actual back buffer.
     JNIEXPORT void JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_waitForNextFrame(
-        JNIEnv *env, jobject renderer, jlong devicePtr, jboolean moving)
+        JNIEnv *env, jobject renderer, jlong devicePtr, jboolean allowExtraFrame)
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
         if (!d3dDevice || d3dDevice->frameLatencyWaitableObject == NULL) return;
-        // Only normal, vsynced frames with stable geometry can run one frame ahead.
+        // Only scheduled, vsynced move frames with stable geometry can run one frame ahead.
         // Restore single-frame latency before the next resize or immediate draw.
-        const UINT latency = moving ? 2 : 1;
+        const UINT latency = allowExtraFrame ? 2 : 1;
         if (latency != d3dDevice->frameLatency &&
             SUCCEEDED(d3dDevice->swapChain->SetMaximumFrameLatency(latency))) {
             d3dDevice->frameLatency = latency;
@@ -1093,10 +1116,9 @@ extern "C"
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
         if (d3dDevice && d3dDevice->fence.Get() != nullptr) {
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            if (d3dDevice->fence->GetCompletedValue() < fenceValue) {
-                d3dDevice->fence->SetEventOnCompletion(fenceValue, d3dDevice->fenceEvent);
-                WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not wait for Direct3D composition.");
+                return;
             }
         }
         DwmFlush();
@@ -1110,15 +1132,18 @@ extern "C"
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
         if (d3dDevice && d3dDevice->fence.Get() != nullptr) {
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue);
+            if (!d3dDevice->signalFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not retire a discarded Direct3D frame.");
+            }
         }
     }
 
     JNIEXPORT jboolean JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_isWindowMoving(
-        JNIEnv *, jobject, jlong handle)
+        JNIEnv *, jobject, jlong handle, jboolean withVsync)
     {
-        return fromJavaPointer<LiveResizeState *>(handle)->moving.load(std::memory_order_relaxed);
+        auto *state = fromJavaPointer<LiveResizeState *>(handle);
+        const ULONGLONG until = state->moveActiveUntil.load(std::memory_order_relaxed);
+        return until != 0 && (withVsync || GetTickCount64() < until);
     }
 
     // Arms the WM_PAINT hold path. Repeated calls coalesce into one update region, so no explicit gate is needed.
@@ -1134,13 +1159,11 @@ extern "C"
     {
         __try {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            for (int i = 0; i < BuffersCount; i++)
-            {
-                if (d3dDevice->fence->GetCompletedValue() < d3dDevice->fenceValues[i])
-                {
-                    d3dDevice->fence->SetEventOnCompletion(d3dDevice->fenceValues[i], d3dDevice->fenceEvent);
-                    WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
-                }
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not retire Direct3D buffers before resize.");
+                return;
+            }
+            for (int i = 0; i < BuffersCount; i++) {
                 d3dDevice->buffers[i].Reset();
             }
             const HRESULT result = d3dDevice->swapChain->ResizeBuffers(
@@ -1167,10 +1190,11 @@ extern "C"
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
             // 1 value in [Present(1, 0)] enables vblank wait so this is how vertical sync works in DirectX.
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->swapChain->Present((int)isVsyncEnabled, 0);
+            const HRESULT result = d3dDevice->swapChain->Present((int)isVsyncEnabled, 0);
             d3dDevice->frameLatencyAcquired = false;
-            d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue);
+            if (!d3dDevice->signalFrame() || FAILED(result)) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not present a Direct3D frame.");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -1190,15 +1214,16 @@ extern "C"
     {
         __try {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->bufferIndex = d3dDevice->swapChain->GetCurrentBackBufferIndex();
-            if (d3dDevice->fence->GetCompletedValue() < fenceValue)
-            {
-                d3dDevice->fence->SetEventOnCompletion(fenceValue, d3dDevice->fenceEvent);
-                WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+            const UINT index = d3dDevice->swapChain->GetCurrentBackBufferIndex();
+            if (index >= BuffersCount) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Invalid Direct3D buffer index.");
+                return 0;
             }
-            d3dDevice->fenceValues[d3dDevice->bufferIndex] = fenceValue + 1;
-            return d3dDevice->bufferIndex;
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not acquire a Direct3D back buffer.");
+                return 0;
+            }
+            return index;
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();

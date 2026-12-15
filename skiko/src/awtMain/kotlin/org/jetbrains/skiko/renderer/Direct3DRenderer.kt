@@ -112,6 +112,9 @@ internal class Direct3DRenderer(
     private var submissionFailed = false // protected by drawLock
     // Guarded by drawLock. Zero is a valid start time when cache trimming is disabled.
     private var pendingMoveFrameStart: Long? = null
+    private var lastScheduledStart = 0L
+    private var normalFrameNanos = 0L
+    private var recordingLeadNanos = 0L
     private val purgeableResourceCacheLimit = direct3DPurgeableResourceCacheLimitFromSystemProperties()
     private val logResourceCacheTrims =
         System.getProperty("skiko.gpu.resourceCacheTrim.log")?.toBoolean() ?: false
@@ -149,7 +152,7 @@ internal class Direct3DRenderer(
     override suspend fun LayerDrawScope.renderFrame(immediate: Boolean) {
         if (immediate) {
             drawAndSwap(withVsync = SkikoProperties.windowsWaitForVsyncOnRedrawImmediately)
-        } else if (liveResizeInstalled && properties.isVsyncEnabled) {
+        } else if (liveResizeInstalled) {
             drawScheduledFrame()
         } else {
             withContext(dispatcherToBlockOn) {
@@ -164,22 +167,27 @@ internal class Direct3DRenderer(
             if (!ready.isActive) return@dispatch
             val result = synchronized(drawLock) {
                 runCatching {
-                    if (generation == liveResizeGeneration.get()) drawAndSwapLocked(withVsync = true, ready = ready)
+                    if (generation == liveResizeGeneration.get()) {
+                        drawAndSwapLocked(withVsync = properties.isVsyncEnabled, ready = ready)
+                    }
                 }.onFailure { failure ->
-                    // No later frame may wait on a fence that the failed submission never signalled.
+                    // A failed submission may have left the swap chain unusable.
                     submissionFailed = true
                     if (ready.isCompleted) {
-                        // The EDT has already started the next recording. Report this failure once,
-                        // and only if we still own the layer.
-                        javax.swing.SwingUtilities.invokeLater {
-                            if (!isDisposed && layer.frameDriver?.renderer === this@Direct3DRenderer) {
-                                if (failure is RenderException) layer.handleRenderException(failure) else throw failure
-                            }
-                        }
+                        // The EDT has already started the next recording.
+                        reportAsyncFailure(failure)
                     }
                 }
             }
             if (ready.isActive) ready.resumeWith(result)
+        }
+    }
+
+    private fun reportAsyncFailure(failure: Throwable) {
+        javax.swing.SwingUtilities.invokeLater {
+            if (!isDisposed && layer.frameDriver?.renderer === this@Direct3DRenderer) {
+                if (failure is RenderException) layer.handleRenderException(failure) else throw failure
+            }
         }
     }
 
@@ -201,23 +209,67 @@ internal class Direct3DRenderer(
             if (hasPreparedLiveResizeFrame || finishedResizeGeneration == liveResizeGeneration.get()) return
             if (currentWidth != scaledLayerWidth || currentHeight != scaledLayerHeight) return
         }
-        // Submit any final proposal left by WM_EXITSIZEMOVE before waiting on its fence.
-        presentPreparedLiveResizeFrameLocked()
+        // Finish any final proposal left by WM_EXITSIZEMOVE before drawing over its buffer.
+        consumePreparedFrame(present = true)
         drawFrame(ready = ready, live = live)
         swap(withVsync)
     }
 
+    // A title-bar drag can delay the EDT, but starting every recording before GPU
+    // submission can also run it ahead of the ordinary animation cadence. Choose which
+    // work to overlap without sleeping, requesting an extra frame or waiting for vblank.
+    private fun shouldRecordBeforeSubmit(stable: Boolean, moving: Boolean): Boolean {
+        if (properties.isVsyncEnabled) return moving
+        if (!stable) {
+            lastScheduledStart = 0L
+            normalFrameNanos = 0L
+            return false
+        }
+        val previous = lastScheduledStart
+        lastScheduledStart = System.nanoTime()
+        val elapsed = lastScheduledStart - previous
+        // An isolated redraw after an idle window does not establish an animation cadence.
+        if (previous == 0L || elapsed !in 1L..100_000_000L) {
+            normalFrameNanos = 0L
+            return moving
+        }
+        val period = normalFrameNanos
+        if (!moving) {
+            if (pendingMoveFrameStart == null) {
+                // Smooth normal frame intervals over about one second at the observed
+                // cadence. Bound the effect of individual stalls and skip the drag endpoint.
+                normalFrameNanos = if (period == 0L) {
+                    elapsed
+                } else {
+                    period + (elapsed - period).coerceAtMost(period) * period / 1_000_000_000L
+                }
+            }
+            return false
+        }
+        // Start a new movement immediately. Carry at most one frame of timing error.
+        recordingLeadNanos = if (pendingMoveFrameStart == null || period == 0L) {
+            0L
+        } else {
+            (recordingLeadNanos + period - elapsed).coerceIn(-period, period)
+        }
+        return recordingLeadNanos <= 0L
+    }
+
     private fun LayerDrawScope.drawFrame(ready: CancellableContinuation<Unit>? = null, live: Boolean = false) {
-        val moving = ready != null && liveResizeInstalled && isSwapChainInitialized &&
-            currentWidth == scaledLayerWidth && currentHeight == scaledLayerHeight && isWindowMoving(liveResizeHandle)
+        val stable = ready != null && liveResizeInstalled && isSwapChainInitialized &&
+            currentWidth == scaledLayerWidth && currentHeight == scaledLayerHeight
+        val moving = stable && isWindowMoving(liveResizeHandle, properties.isVsyncEnabled)
+        val recordBeforeSubmit = shouldRecordBeforeSubmit(stable, moving)
         // Regular and resize frames share the slot until Present. The first frame acquires
         // it in createSurfaces, as the swap chain does not exist yet here.
         if (liveResizeInstalled && isSwapChainInitialized) {
-            waitForNextFrame(device, moving)
+            // Present(0) can overlap the next recording without queuing an additional
+            // presentation. Keep the existing extra latency slot for vsynced moves only.
+            waitForNextFrame(device, moving && properties.isVsyncEnabled)
         }
-        // Do this before initSurface can release the previous back buffers, including on a
-        // switch from dragging the window to a synchronous resize or an immediate frame.
-        finishMoveFrame()
+        // During consecutive unsynced moves, acquiring the next buffer already waits
+        // for the last GPU submission. Drain normally before switching paths.
+        if (!moving || properties.isVsyncEnabled) finishMoveFrame()
         val cacheFrameStart = if (purgeableResourceCacheLimit >= 0L) resourceCacheFrameStart() else 0L
         if (!ensureContext()) {
             throw RenderException("Cannot init graphic Direct3D context")
@@ -230,9 +282,9 @@ internal class Direct3DRenderer(
             }
             layer.draw(this)
         }
-        // Only an ordinary, vsynced title-bar drag can overlap the next recording with submission.
+        // Only a scheduled title-bar drag with stable geometry can overlap the next recording with submission.
         // The picture has been consumed. Keep drawLock through Present so resize and teardown still wait.
-        if (moving) ready?.resumeWith(Result.success(Unit))
+        if (recordBeforeSubmit) ready?.resumeWith(Result.success(Unit))
         flushFrame(cacheFrameStart, surface ?: return, deferGpuWait = moving)
     }
 
@@ -290,11 +342,15 @@ internal class Direct3DRenderer(
         currentWidth = width
         currentHeight = height
         val backBufferIndex = getBufferIndex(device)
+        // The queue fence covers the last submission. Poll Skia callbacks and trim
+        // unlocked resources without issuing another synchronous submit.
+        finishMoveFrame(waitForGpu = false)
         surface = surfaces[backBufferIndex]
         canvas = surface!!.canvas
     }
 
     private fun LayerDrawScope.createSurfaces(context: DirectContext, width: Int, height: Int) {
+        finishMoveFrame()
         disposeSurfaces()
         context.flush()
         val justInitialized = changeSize(width, height)
@@ -321,7 +377,7 @@ internal class Direct3DRenderer(
 
         if (justInitialized) {
             initFence(device)
-            if (liveResizeInstalled) waitForNextFrame(device, moving = false)
+            if (liveResizeInstalled) waitForNextFrame(device, allowExtraFrame = false)
         }
         bufferWidth = width
         bufferHeight = height
@@ -334,10 +390,10 @@ internal class Direct3DRenderer(
         return (required + 127) and -128
     }
 
-    private fun finishMoveFrame() {
+    private fun finishMoveFrame(waitForGpu: Boolean = true) {
         val start = pendingMoveFrameStart ?: return
         pendingMoveFrameStart = null
-        flushFrame(start, surface = null)
+        flushFrame(start, surface = null, deferGpuWait = !waitForGpu)
     }
 
     private fun flushFrame(cacheFrameStart: Long, surface: Surface?, deferGpuWait: Boolean = false) {
@@ -352,7 +408,8 @@ internal class Direct3DRenderer(
                 getPtr(context),
                 getPtr(surface),
                 purgeableResourceCacheLimit,
-                cacheFrameStart
+                cacheFrameStart,
+                waitForGpu = !deferGpuWait
             )
             if (releasedBytes > 0L) {
                 resourceCacheTrimmedBytes = (resourceCacheTrimmedBytes + releasedBytes)
@@ -513,15 +570,9 @@ internal class Direct3DRenderer(
         if (isResizeFrame) {
             synchronized(drawLock) {
                 if (isDisposed || submissionFailed) return
-                // Snap layouts can replace an in-flight resize proposal before WM_WINDOWPOSCHANGED gets a chance
-                // to present it. ResizeBuffers must not wait for that abandoned frame's Present-side fence while
-                // the toolkit thread is waiting for this EDT render and then re-enters the present callback.
-                // Complete the abandoned GPU work without presenting it, then let the replacement frame own the
-                // pending-present slot.
-                if (hasPreparedLiveResizeFrame) {
-                    discardPreparedFrame(device)
-                    hasPreparedLiveResizeFrame = false
-                }
+                // Snap layouts can replace a proposal before WM_WINDOWPOSCHANGED. Retire the
+                // abandoned GPU work without presenting pixels intended for the old geometry.
+                consumePreparedFrame(present = false)
                 // Prepare the exact-size content while Win32 still exposes the preceding geometry. Native code calls
                 // presentPreparedLiveResizeFrame only from WM_WINDOWPOSCHANGED, after these pixels and the HWND bounds
                 // describe the same resize step.
@@ -535,27 +586,35 @@ internal class Direct3DRenderer(
 
     /** Called from native WM_WINDOWPOSCHANGED after the prepared frame's geometry has committed. */
     @Suppress("unused")
-    private fun presentPreparedLiveResizeFrame() {
-        synchronized(drawLock) {
-            if (isDisposed) return
-            presentPreparedLiveResizeFrameLocked()
-        }
-    }
-
-    private fun presentPreparedLiveResizeFrameLocked() {
-        if (!hasPreparedLiveResizeFrame) return
-        swap(withVsync = false)
-        waitForComposition(device)
-        hasPreparedLiveResizeFrame = false
-    }
+    private fun presentPreparedLiveResizeFrame() = finishPreparedFrameFromToolkit(present = true)
 
     /** Releases a superseded prepared frame without displaying pixels for its stale geometry. */
     @Suppress("unused")
-    private fun discardPreparedLiveResizeFrame() {
+    private fun discardPreparedLiveResizeFrame() = finishPreparedFrameFromToolkit(present = false)
+
+    private fun finishPreparedFrameFromToolkit(present: Boolean) {
         synchronized(drawLock) {
-            if (isDisposed || !hasPreparedLiveResizeFrame) return
+            if (isDisposed || submissionFailed) return
+            try {
+                consumePreparedFrame(present)
+            } catch (failure: RenderException) {
+                // The Win32 callback runs outside the layer's normal draw scope.
+                submissionFailed = true
+                reportAsyncFailure(failure)
+            }
+        }
+    }
+
+    // Called under drawLock. Claim the proposal before entering DXGI so that a failed
+    // presentation or composition wait cannot cause a second attempt on the same buffer.
+    private fun consumePreparedFrame(present: Boolean) {
+        if (!hasPreparedLiveResizeFrame) return
+        hasPreparedLiveResizeFrame = false
+        if (present) {
+            swap(withVsync = false)
+            waitForComposition(device)
+        } else {
             discardPreparedFrame(device)
-            hasPreparedLiveResizeFrame = false
         }
     }
 
@@ -592,13 +651,19 @@ internal class Direct3DRenderer(
     ): Long
     private external fun uninstallLiveResizeHook(handle: Long)
     private external fun postLiveResizeRender(handle: Long)
-    private external fun waitForNextFrame(device: Long, moving: Boolean)
+    private external fun waitForNextFrame(device: Long, allowExtraFrame: Boolean)
     private external fun waitForComposition(device: Long)
     private external fun discardPreparedFrame(device: Long)
     private external fun resourceCacheFrameStart(): Long
-    private external fun isWindowMoving(handle: Long): Boolean
+    private external fun isWindowMoving(handle: Long, withVsync: Boolean): Boolean
     private external fun submitMoveFrame(context: Long, surface: Long)
-    private external fun flush(context: Long, surface: Long, purgeableResourceCacheLimit: Long, frameStartNanos: Long): Long
+    private external fun flush(
+        context: Long,
+        surface: Long,
+        purgeableResourceCacheLimit: Long,
+        frameStartNanos: Long,
+        waitForGpu: Boolean
+    ): Long
 
     private fun direct3DPurgeableResourceCacheLimitFromSystemProperties(): Long {
         return direct3DMemorySizeFromSystemProperties("skiko.gpu.resourceCachePurgeableBytesLimit", -1L)

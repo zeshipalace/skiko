@@ -71,7 +71,8 @@ extern "C"
         jlong contextPtr,
         jlong surfacePtr,
         jlong purgeableResourceCacheLimit,
-        jlong frameStartNanos)
+        jlong frameStartNanos,
+        jboolean waitForGpu)
     {
         __try
         {
@@ -79,9 +80,16 @@ extern "C"
             // A move frame already submitted by submitMoveFrame only needs the wait and cache trim.
             if (surfacePtr) {
                 SkSurface *surface = fromJavaPointer<SkSurface *>(surfacePtr);
-                context->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo());
+                if (!context->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo()).fSuccess) {
+                    throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not flush the Direct3D frame.");
+                    return 0;
+                }
             }
-            if (!context->submit(GrSyncCpu::kYes)) {
+            if (!waitForGpu && !surfacePtr) {
+                // The device queue fence has completed. Process Skia callbacks without
+                // a second synchronous submit. Only unlocked resources are purgeable.
+                context->checkAsyncWorkCompletion();
+            } else if (!context->submit(GrSyncCpu::kYes)) {
                 throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not complete the Direct3D frame.");
                 return 0;
             }
