@@ -2,7 +2,7 @@ package org.jetbrains.skiko
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import org.jetbrains.skiko.renderer.dispatcherToBlockOn
+import org.jetbrains.skiko.renderer.frameLimiterDispatcher
 import java.awt.Canvas
 import java.awt.Component
 import java.awt.Graphics
@@ -88,7 +88,7 @@ internal fun layerFrameLimiter(
     }
 
     return FrameLimiter(
-        scope + dispatcherToBlockOn,
+        scope + frameLimiterDispatcher,
         frameMillis = {
             frames.trySend(Unit)
             (1000 / state.frameLimit).toLong()
