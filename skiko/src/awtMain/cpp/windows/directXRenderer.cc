@@ -1,6 +1,7 @@
 #ifdef SK_DIRECT3D
 #include <locale>
 #include <algorithm>
+#include <atomic>
 #include <Windows.h>
 #include <jawt_md.h>
 #include "jni_helpers.h"
@@ -41,11 +42,33 @@ public:
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcDevice;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcVisual;
-    uint64_t fenceValues[BuffersCount];
+    uint64_t lastSubmittedFence = 0;
     HANDLE fenceEvent = NULL;
     HANDLE frameLatencyWaitableObject = NULL;
+    // Protected by the renderer's drawLock. A discarded proposal did not queue a Present,
+    // so the next frame still owns the same DXGI frame-latency slot.
+    bool frameLatencyAcquired = false;
+    UINT frameLatency = 1;
     UINT swapChainFlags = 0;
-    unsigned int bufferIndex;
+
+    // One strictly increasing timeline for both buffers, including abandoned resize proposals.
+    // Never record a fence value that the queue has not accepted.
+    bool signalFrame() {
+        const UINT64 value = lastSubmittedFence + 1;
+        if (FAILED(queue->Signal(fence.Get(), value))) return false;
+        lastSubmittedFence = value;
+        return true;
+    }
+
+    bool waitForLastFrame() {
+        const UINT64 value = lastSubmittedFence;
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return false;
+        if (completed >= value) return true;
+        if (FAILED(fence->SetEventOnCompletion(value, fenceEvent))) return false;
+        return WaitForSingleObjectEx(fenceEvent, INFINITE, FALSE) == WAIT_OBJECT_0 &&
+            fence->GetCompletedValue() != UINT64_MAX;
+    }
 
     ~DirectXDevice()
     {
@@ -67,7 +90,7 @@ public:
         device.Reset();
     }
 
-    void initSwapChain(UINT width, UINT height, jboolean transparency, jboolean synchronousLiveResize) {
+    bool initSwapChain(UINT width, UINT height, jboolean transparency, jboolean synchronousLiveResize) {
         Microsoft::WRL::ComPtr<IDXGIFactory4> swapChainFactory4;
         Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain1;
         CreateDXGIFactory2(0, IID_PPV_ARGS(&swapChainFactory4));
@@ -92,11 +115,15 @@ public:
                 result = CreateSwapChainForComposition(swapChainFactory4.Get(), width, height, swapChain1.GetAddressOf());
             }
         }
-        if (!transparency || FAILED(result)) {
+        const bool composition = transparency && SUCCEEDED(result);
+        if (!composition) {
             /*
              * It's just a fallback path that added for compatibility.
              * In this case transparency won't be supported.
             */
+            dcVisual.Reset();
+            dcTarget.Reset();
+            dcDevice.Reset();
             swapChain1.Reset();
             result = CreateSwapChainForHwnd(swapChainFactory4.Get(), width, height, scaling, swapChain1.GetAddressOf());
             if (FAILED(result) && swapChainFlags != 0) {
@@ -115,6 +142,7 @@ public:
             frameLatencyWaitableObject = swapChain->GetFrameLatencyWaitableObject();
         }
         swapChainFactory4.Reset();
+        return composition && swapChain.Get() != nullptr;
     }
 
 private:
@@ -180,10 +208,14 @@ struct LiveResizeState {
     SIZE enforcedChildSize = {};    // what the child is held at during a drag; see enforcedChildSizeForResizeStep
     SIZE preRenderedFrameSize = {}; // full-client frame rendered from WM_WINDOWPOSCHANGING, before geometry changes
     bool hasPreparedFrame = false;  // rendered into the back buffer, but presented only after HWND geometry commits
+    bool pendingClientResize = false; // geometry committed during the EDT round trip
     bool currentWindowPosResized = false; // current WM_WINDOWPOSCHANGING step changes the window size
     bool inSizeMoveLoop = false;    // WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE, which covers plain moves too
     bool liveResizeEngaged = false; // platform-driven frames active (engaged at loop entry, incl. plain moves)
     bool engageOnMove = false;      // engage at WM_ENTERSIZEMOVE, or only at the first actual resize step
+    // WM_MOVING stops during a title-bar hold, but WM_EXITSIZEMOVE only arrives on release.
+    // Allow brief gaps between position notifications before returning to normal latency.
+    std::atomic<ULONGLONG> moveActiveUntil{0};
     bool stateChangeInFlight = false; // maximize/restore geometry is being animated by the window manager
     bool deferResizeEnd = false;    // let the state-change WindowProc return before resuming the EDT scheduler
     bool sawSizingMessage = false;  // distinguishes an edge resize from a title-bar move that may end in Snap
@@ -191,7 +223,9 @@ struct LiveResizeState {
     bool hasAppliedChildSize = false;
     LONGLONG lastMoveFrameQpc = 0;  // QPC timestamp used to throttle position-message frames
     LONGLONG moveFrameIntervalQpc = 0;
-    bool detached = false;          // uninstalled, but a proc we couldn't remove still needs us to forward; see below
+    std::atomic<bool> detached{false};
+    unsigned users = 1; // one registration plus each in-flight window procedure
+    bool deleteOnDrain = false;
 };
 
 static const wchar_t *kLiveResizeStateProp = L"SkikoLiveResizeState";
@@ -201,15 +235,15 @@ static LiveResizeState *liveResizeStateFor(HWND hWnd)
     return reinterpret_cast<LiveResizeState *>(GetPropW(hWnd, kLiveResizeStateProp));
 }
 
-// Points hWnd at [ours] and returns the proc it replaced.
+// Save the forwarding address before publishing the hook to the toolkit thread.
 // Not SetWindowSubclass, which would chain more cleanly: it must be called from the thread that OWNS the window,
 // and we install from the EDT while the AWT frame HWND belongs to the toolkit thread.
-static WNDPROC installWndProcHook(HWND hWnd, LiveResizeState *state, WNDPROC ours) {
-    if (!hWnd) return nullptr;
-    SetPropW(hWnd, kLiveResizeStateProp, (HANDLE)state);
-    const WNDPROC original = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
-    SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)ours);
-    return original;
+static bool installWndProcHook(HWND hWnd, LiveResizeState *state, WNDPROC ours, WNDPROC &original) {
+    original = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
+    if (!original || !SetPropW(hWnd, kLiveResizeStateProp, (HANDLE)state)) return false;
+    if (SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)ours)) return true;
+    RemovePropW(hWnd, kLiveResizeStateProp);
+    return false;
 }
 
 // Undoes installWndProcHook. Returns whether successful.
@@ -218,9 +252,8 @@ static bool uninstallWndProcHook(HWND hWnd, WNDPROC ours, WNDPROC original) {
     if ((WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC) != ours) {
         return false;
     }
-    SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)original);
-    RemovePropW(hWnd, kLiveResizeStateProp);
-    return true;
+    if (!SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)original)) return false;
+    return RemovePropW(hWnd, kLiveResizeStateProp) != nullptr;
 }
 
 // Hands a message on to the proc we replaced. A null [original] means we couldn't find our state at all, so there's
@@ -238,8 +271,42 @@ static JNIEnv *getJniEnv() {
     return env;
 }
 
+// The EDT can dispose the renderer while a window procedure is pumping messages for
+// a synchronous frame. Protect lookup and retention together, never a Java or AWT call.
+static SRWLOCK resizeStateLock = SRWLOCK_INIT;
+
+static void releaseResizeState(LiveResizeState *state) {
+    AcquireSRWLockExclusive(&resizeStateLock);
+    const bool last = --state->users == 0;
+    ReleaseSRWLockExclusive(&resizeStateLock);
+    if (!last) return;
+    if (state->renderer) {
+        if (JNIEnv *env = getJniEnv()) env->DeleteGlobalRef(state->renderer);
+        state->renderer = nullptr;
+    }
+    // A hook still underneath a third-party subclass must retain its forwarding address.
+    if (state->deleteOnDrain) delete state;
+}
+
+class ResizeCallback {
+public:
+    LiveResizeState *state;
+    WNDPROC original;
+
+    ResizeCallback(HWND hwnd, bool child) {
+        AcquireSRWLockExclusive(&resizeStateLock);
+        state = liveResizeStateFor(hwnd);
+        original = state ? (child ? state->originalContentProc : state->originalProc) : nullptr;
+        if (state && !state->detached) ++state->users;
+        else state = nullptr;
+        ReleaseSRWLockExclusive(&resizeStateLock);
+    }
+    ResizeCallback(const ResizeCallback &) = delete;
+    ~ResizeCallback() { if (state) releaseResizeState(state); }
+};
+
 static void javaOnLiveResizeStarted(LiveResizeState *s) {
-    if (!s->renderer) return;
+    if (s->detached || !s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
     static jmethodID mid = nullptr;
@@ -253,7 +320,7 @@ static void javaOnLiveResizeStarted(LiveResizeState *s) {
 }
 
 static void javaOnLiveResizeEnded(LiveResizeState *s) {
-    if (!s->renderer) return;
+    if (s->detached || !s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
     static jmethodID mid = nullptr;
@@ -267,7 +334,7 @@ static void javaOnLiveResizeEnded(LiveResizeState *s) {
 }
 
 static void javaDrawFrameWhileLiveResizing(LiveResizeState *s, bool isResizeFrame) {
-    if (!s->renderer) return;
+    if (s->detached || !s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
     static jmethodID mid = nullptr;
@@ -286,16 +353,17 @@ static SIZE enforcedChildSizeForResizeStep(SIZE pending, SIZE committed) {
     return { std::max(pending.cx, committed.cx), std::max(pending.cy, committed.cy) };
 }
 
-static bool clientAreaFillsWindow(HWND hWnd) {
+static bool clientAreaFillsWindow(HWND hWnd, SIZE *clientSize = nullptr) {
     RECT windowRect = {};
     RECT clientRect = {};
     if (!GetWindowRect(hWnd, &windowRect) || !GetClientRect(hWnd, &clientRect)) return false;
-    return windowRect.right - windowRect.left == clientRect.right - clientRect.left &&
-           windowRect.bottom - windowRect.top == clientRect.bottom - clientRect.top;
+    const SIZE size = { clientRect.right - clientRect.left, clientRect.bottom - clientRect.top };
+    if (clientSize) *clientSize = size;
+    return windowRect.right - windowRect.left == size.cx && windowRect.bottom - windowRect.top == size.cy;
 }
 
 static void applyEnforcedChildSize(LiveResizeState *s) {
-    if (!s->contentHwnd) return;
+    if (s->detached || !s->contentHwnd) return;
     // appliedChildSize tracks the content HWND's real size (kept current by its WM_WINDOWPOSCHANGED), so this
     // only sends a SetWindowPos when the child actually diverged - e.g. Swing's async doLayout landing mid-hold -
     // and not once per WM_PAINT frame of a plain move.
@@ -310,7 +378,7 @@ static void applyEnforcedChildSize(LiveResizeState *s) {
 }
 
 static void javaPresentPreparedLiveResizeFrame(LiveResizeState *s) {
-    if (!s->renderer) return;
+    if (s->detached || !s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
     static jmethodID mid = nullptr;
@@ -324,7 +392,7 @@ static void javaPresentPreparedLiveResizeFrame(LiveResizeState *s) {
 }
 
 static void javaDiscardPreparedLiveResizeFrame(LiveResizeState *s) {
-    if (!s->renderer) return;
+    if (s->detached || !s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
     static jmethodID mid = nullptr;
@@ -338,6 +406,8 @@ static void javaDiscardPreparedLiveResizeFrame(LiveResizeState *s) {
 }
 
 static void beginSystemStateChange(LiveResizeState *s) {
+    s->moveActiveUntil = 0;
+    s->pendingClientResize = false;
     s->stateChangeInFlight = true;
     s->deferResizeEnd = true;
     s->preRenderedFrameSize = {};
@@ -352,6 +422,7 @@ static void driveMoveFrame(LiveResizeState *s) {
 }
 
 static void renderPendingResizeFrame(LiveResizeState *s, SIZE pendingSize) {
+    s->moveActiveUntil = 0;
     if (!s->liveResizeEngaged)
     {
         s->liveResizeEngaged = true;
@@ -365,14 +436,58 @@ static void renderPendingResizeFrame(LiveResizeState *s, SIZE pendingSize) {
     s->lastFrameClientSize = pendingSize;
     applyEnforcedChildSize(s);
     javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ true);
-    s->hasPreparedFrame = true;
+    s->hasPreparedFrame = !s->detached && s->inSizeMoveLoop && s->liveResizeEngaged && !s->stateChangeInFlight;
+}
+
+static void prepareFullWindowResizeFrame(LiveResizeState *s, const WINDOWPOS &pos) {
+    if (!s->inSizeMoveLoop || s->stateChangeInFlight || pos.cx <= 0 || pos.cy <= 0 || isPumpingEdt()) return;
+    if (s->preRenderedFrameSize.cx == pos.cx && s->preRenderedFrameSize.cy == pos.cy) return;
+
+    SIZE clientSize;
+    if (!IsWindowVisible(s->frameHwnd) || !clientAreaFillsWindow(s->frameHwnd, &clientSize)) return;
+
+    // Title-bar moves can omit SWP_NOSIZE until WM_WINDOWPOSCHANGED. An unchanged proposal must
+    // not pause the normal scheduler. A proposal adjusted back to the committed size can
+    // still require replacing a prepared frame.
+    if (!s->hasPreparedFrame && pos.cx == clientSize.cx && pos.cy == clientSize.cy) return;
+
+    const SIZE pendingSize = { pos.cx, pos.cy };
+    renderPendingResizeFrame(s, pendingSize);
+    if (s->hasPreparedFrame) s->preRenderedFrameSize = pendingSize;
+}
+
+// Usually WM_WINDOWPOSCHANGING already prepared this size. A nested SetWindowPos can
+// also commit while the EDT is busy drawing. Reconcile it on the next safe paint.
+static void finishCommittedResize(LiveResizeState *s) {
+    RECT client = {};
+    if (!GetClientRect(s->frameHwnd, &client)) return;
+    const SIZE size = { client.right - client.left, client.bottom - client.top };
+    if (size.cx <= 0 || size.cy <= 0) return;
+    const bool catchUp = s->pendingClientResize;
+    s->pendingClientResize = false;
+    s->preRenderedFrameSize = {};
+    if (s->lastFrameClientSize.cx != size.cx || s->lastFrameClientSize.cy != size.cy ||
+        (catchUp && !s->hasPreparedFrame)) {
+        renderPendingResizeFrame(s, size);
+    }
+    if (s->detached || !s->liveResizeEngaged || s->stateChangeInFlight) return;
+    if (!s->pendingClientResize) {
+        s->enforcedChildSize = size;
+        applyEnforcedChildSize(s);
+    }
+    if (s->hasPreparedFrame) {
+        if (s->pendingClientResize) javaDiscardPreparedLiveResizeFrame(s);
+        else javaPresentPreparedLiveResizeFrame(s);
+        s->hasPreparedFrame = false;
+    }
 }
 
 // DXGI clips the presented buffer to the child, so the child's size AT THE PRESENT bounds what reaches the screen.
 // This prevents the wrong size from being applied to the child during live resize.
 static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    LiveResizeState *s = liveResizeStateFor(hWnd);
-    if (!s || s->detached) return forwardToOriginal(s ? s->originalContentProc : nullptr, hWnd, msg, wParam, lParam);
+    ResizeCallback call(hWnd, /*child*/ true);
+    LiveResizeState *s = call.state;
+    if (!s) return forwardToOriginal(call.original, hWnd, msg, wParam, lParam);
     if (msg == WM_WINDOWPOSCHANGING && s->liveResizeEngaged && !s->stateChangeInFlight) {
         WINDOWPOS *p = (WINDOWPOS *)lParam;
         if (!(p->flags & SWP_NOSIZE))
@@ -387,7 +502,7 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
         }
     }
     const LRESULT result = forwardToOriginal(s->originalContentProc, hWnd, msg, wParam, lParam);
-    if (msg == WM_WINDOWPOSCHANGED) {
+    if (msg == WM_WINDOWPOSCHANGED && !s->detached) {
         // Track the child's real size so applyEnforcedChildSize can tell our own no-op repeats from a genuine
         // divergence (e.g. Swing's async doLayout landing mid-resize) that must be re-asserted.
         WINDOWPOS *wp = (WINDOWPOS *)lParam;
@@ -408,18 +523,21 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
 }
 
 static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    LiveResizeState *s = liveResizeStateFor(hWnd);
-    if (!s || s->detached) return forwardToOriginal(s ? s->originalProc : nullptr, hWnd, msg, wParam, lParam);
+    ResizeCallback call(hWnd, /*child*/ false);
+    LiveResizeState *s = call.state;
+    if (!s) return forwardToOriginal(call.original, hWnd, msg, wParam, lParam);
     switch (msg)
     {
         case WM_ERASEBKGND:
             if (s->inSizeMoveLoop) return 1;
             break;
         case WM_ENTERSIZEMOVE: {
+            s->moveActiveUntil = 0;
             s->inSizeMoveLoop = true;
             s->liveResizeEngaged = false;
             s->preRenderedFrameSize = {};
             s->hasPreparedFrame = false;
+            s->pendingClientResize = false;
             s->currentWindowPosResized = false;
             s->stateChangeInFlight = false;
             s->deferResizeEnd = false;
@@ -443,7 +561,14 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             }
             break;
         }
+        case WM_MOVING: {
+            constexpr ULONGLONG moveGraceMs = 50;
+            const bool moving = s->inSizeMoveLoop && !s->liveResizeEngaged && !s->stateChangeInFlight;
+            s->moveActiveUntil.store(moving ? GetTickCount64() + moveGraceMs : 0, std::memory_order_relaxed);
+            break;
+        }
         case WM_SIZING:
+            s->moveActiveUntil = 0;
             s->sawSizingMessage = true;
             break;
         case WM_SYSCOMMAND: {
@@ -475,34 +600,10 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             // client size and arrives before WM_NCCALCSIZE. Render here while GetWindowRect and DWM still expose the
             // committed geometry; otherwise a screen sampler (and, on a fast drag, the user) can observe the new
             // outer edge during the few milliseconds spent laying out and presenting from WM_NCCALCSIZE.
-            if (
-                s->inSizeMoveLoop && resized && !s->stateChangeInFlight &&
-                windowPos->cx > 0 && windowPos->cy > 0 && IsWindowVisible(hWnd) &&
-                clientAreaFillsWindow(hWnd) && !isPumpingEdt()
-            ) {
-                const SIZE pendingSize = { windowPos->cx, windowPos->cy };
-                const bool alreadyRendered =
-                    s->preRenderedFrameSize.cx == pendingSize.cx && s->preRenderedFrameSize.cy == pendingSize.cy;
-                if (!alreadyRendered) {
-                    renderPendingResizeFrame(s, pendingSize);
-                    s->preRenderedFrameSize = pendingSize;
-                }
-            }
+            if (resized) prepareFullWindowResizeFrame(s, *windowPos);
             LRESULT result = forwardToOriginal(s->originalProc, hWnd, msg, wParam, lParam);
             // The original procedure may constrain WINDOWPOS. Render its adjusted size before returning as well.
-            if (
-                s->inSizeMoveLoop && resized && !s->stateChangeInFlight &&
-                windowPos->cx > 0 && windowPos->cy > 0 && IsWindowVisible(hWnd) &&
-                clientAreaFillsWindow(hWnd) && !isPumpingEdt()
-            ) {
-                const SIZE adjustedSize = { windowPos->cx, windowPos->cy };
-                const bool alreadyRendered =
-                    s->preRenderedFrameSize.cx == adjustedSize.cx && s->preRenderedFrameSize.cy == adjustedSize.cy;
-                if (!alreadyRendered) {
-                    renderPendingResizeFrame(s, adjustedSize);
-                    s->preRenderedFrameSize = adjustedSize;
-                }
-            }
+            if (resized && !s->detached) prepareFullWindowResizeFrame(s, *windowPos);
             return result;
         }
         case WM_WINDOWPOSCHANGED: {
@@ -510,6 +611,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             const bool resized = windowPos && !(windowPos->flags & SWP_NOSIZE);
             const bool completedSystemStateChange = s->stateChangeInFlight;
             const LRESULT result = forwardToOriginal(s->originalProc, hWnd, msg, wParam, lParam);
+            if (s->detached) return result;
             if (completedSystemStateChange) {
                 // Nested child sizing from the original procedure has now observed stateChangeInFlight and was left
                 // to AWT. Resume platform-driven move frames for any drag that continues after a restore transition.
@@ -533,26 +635,13 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                     driveMoveFrame(s);
                 }
             }
-            if (s->inSizeMoveLoop && s->liveResizeEngaged && resized && !isPumpingEdt()) {
-                // WM_WINDOWPOSCHANGED is sent only after the new HWND geometry has been applied. Finish any adjusted
-                // layout now, resize the child to that exact committed client, then Present the back buffer prepared
-                // by WM_WINDOWPOSCHANGING/WM_NCCALCSIZE. DWM can no longer pair future pixels with the old bounds, or
-                // expose the enlarged bounds while the matching Present is still merely queued.
-                RECT client = {};
-                GetClientRect(hWnd, &client);
-                const SIZE committedSize = { client.right - client.left, client.bottom - client.top };
-                if (
-                    committedSize.cx > 0 && committedSize.cy > 0 &&
-                    (s->lastFrameClientSize.cx != committedSize.cx ||
-                     s->lastFrameClientSize.cy != committedSize.cy)
-                ) {
-                    renderPendingResizeFrame(s, committedSize);
-                }
-                s->enforcedChildSize = committedSize;
-                applyEnforcedChildSize(s);
-                if (s->hasPreparedFrame) {
-                    javaPresentPreparedLiveResizeFrame(s);
-                    s->hasPreparedFrame = false;
+            if (s->inSizeMoveLoop && s->liveResizeEngaged && resized) {
+                if (isPumpingEdt()) {
+                    // The EDT can be blocked sending us this very message.
+                    s->pendingClientResize = true;
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                } else {
+                    finishCommittedResize(s);
                 }
             }
             return result;
@@ -566,6 +655,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             const bool fullWindowClient = p && clientAreaFillsWindow(hWnd);
             const RECT proposedFrameRect = p ? p->rgrc[0] : RECT{};
             LRESULT r = forwardToOriginal(s->originalProc, hWnd, msg, wParam, lParam);
+            if (s->detached) return r;
             // isPumpingEdt(): our own render re-enters here, because the EDT's SetWindowPos is SENT back to this
             // thread. Starting a second round-trip would deadlock against the EDT already blocked in SendMessage.
             bool renderedResizeFrame = false;
@@ -612,6 +702,10 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 // A resize frame is intentionally left in the back buffer until WM_WINDOWPOSCHANGED. Do not let a
                 // nested/early paint advance the swap chain between preparation and that matching geometry commit.
                 if (s->hasPreparedFrame) return 0;
+                if (s->pendingClientResize) {
+                    finishCommittedResize(s);
+                    return 0;
+                }
                 // A hold is where Swing's async doLayout lands, so the size has to be re-asserted here too.
                 applyEnforcedChildSize(s);
                 driveMoveFrame(s);
@@ -619,17 +713,17 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             }
             break;
         case WM_EXITSIZEMOVE:
+            s->moveActiveUntil = 0;
             // Snap may choose the maximize placement only after WM_EXITSIZEMOVE. A title-bar move therefore has
             // no state-change WINDOWPOS to detect yet, but synchronously resuming Compose here would still sit
             // between release and DWM's transition. A real edge resize emits WM_SIZING and keeps its synchronous
             // final frame; a pure move returns immediately and resumes the scheduler from the EDT queue.
-            s->deferResizeEnd = s->deferResizeEnd || !s->sawSizingMessage;
+            s->deferResizeEnd = s->deferResizeEnd || !s->sawSizingMessage || isPumpingEdt();
             if (s->liveResizeEngaged && s->hasPreparedFrame) {
                 if (s->deferResizeEnd) {
                     javaDiscardPreparedLiveResizeFrame(s);
                 } else {
-                    // Never abandon a prepared back buffer: the next getBufferIndex would wait for a fence value
-                    // whose Signal is issued by Present, deadlocking against the window thread meant to perform it.
+                    // Commit the last edge-resize proposal before the scheduler takes over its buffer.
                     RECT rc = {};
                     GetClientRect(hWnd, &rc);
                     s->enforcedChildSize = { rc.right - rc.left, rc.bottom - rc.top };
@@ -657,6 +751,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             break;
         case WM_DESTROY:
         case WM_NCDESTROY:
+            s->moveActiveUntil = 0;
             // A test failure or application close can tear the window down before the modal sizing loop emits its
             // normal exit message. Do not start further EDT round-trips from teardown geometry messages.
             s->inSizeMoveLoop = false;
@@ -921,17 +1016,23 @@ extern "C"
         return toJavaPointer(d3dDevice);
     }
 
-    JNIEXPORT void JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_initSwapChain(
+    JNIEXPORT jboolean JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_initSwapChain(
         JNIEnv *env, jobject renderer, jlong devicePtr, jint width, jint height, jboolean transparency, jboolean synchronousLiveResize)
     {
         __try
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            d3dDevice->initSwapChain((UINT) width, (UINT) height, transparency, synchronousLiveResize);
+            const bool composition = d3dDevice->initSwapChain((UINT) width, (UINT) height, transparency, synchronousLiveResize);
+            if (!d3dDevice->swapChain) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not create a Direct3D swap chain.");
+                return JNI_FALSE;
+            }
+            return composition;
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
             throwJavaRenderExceptionByExceptionCode(env, __FUNCTION__, code);
+            return JNI_FALSE;
         }
     }
 
@@ -941,13 +1042,14 @@ extern "C"
         __try
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            for (int i = 0; i < BuffersCount; i++)
-            {
-                d3dDevice->fenceValues[i] = 10000;
+            if (FAILED(d3dDevice->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence)))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not create a Direct3D fence.");
+                return;
             }
-            d3dDevice->device->CreateFence(d3dDevice->fenceValues[0], D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence));
             d3dDevice->fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-            SkASSERT(d3dDevice->fenceEvent);
+            if (!d3dDevice->fenceEvent) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not create a Direct3D fence event.");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -973,20 +1075,35 @@ extern "C"
         JNIEnv *env, jobject renderer, jlong devicePtr, jint backBufferIndex)
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-        if (!d3dDevice->buffers[backBufferIndex]) {
-            d3dDevice->swapChain->GetBuffer(backBufferIndex, IID_PPV_ARGS(&d3dDevice->buffers[backBufferIndex]));
+        if (backBufferIndex < 0 || backBufferIndex >= BuffersCount) {
+            throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Invalid Direct3D back buffer index.");
+            return 0;
         }
-        return toJavaPointer(d3dDevice->buffers[backBufferIndex].Get());
+        auto &buffer = d3dDevice->buffers[backBufferIndex];
+        if (!buffer && (FAILED(d3dDevice->swapChain->GetBuffer(backBufferIndex, IID_PPV_ARGS(&buffer))) || !buffer)) {
+            throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not obtain a Direct3D back buffer.");
+            return 0;
+        }
+        return toJavaPointer(buffer.Get());
     }
 
     // A frame-latency waitable swap chain has to be waited before rendering every frame, including the first one.
-    // This drains the preceding presentation before Skia starts modifying the next back buffer.
+    // This bounds presentation latency. A separate fence protects reuse of the actual back buffer.
     JNIEXPORT void JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_waitForNextFrame(
-        JNIEnv *env, jobject renderer, jlong devicePtr)
+        JNIEnv *env, jobject renderer, jlong devicePtr, jboolean allowExtraFrame)
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-        if (d3dDevice && d3dDevice->frameLatencyWaitableObject != NULL) {
-            WaitForSingleObjectEx(d3dDevice->frameLatencyWaitableObject, 100, FALSE);
+        if (!d3dDevice || d3dDevice->frameLatencyWaitableObject == NULL) return;
+        // Only scheduled, vsynced move frames with stable geometry can run one frame ahead.
+        // Restore single-frame latency before the next resize or immediate draw.
+        const UINT latency = allowExtraFrame ? 2 : 1;
+        if (latency != d3dDevice->frameLatency &&
+            SUCCEEDED(d3dDevice->swapChain->SetMaximumFrameLatency(latency))) {
+            d3dDevice->frameLatency = latency;
+        }
+        if (!d3dDevice->frameLatencyAcquired) {
+            d3dDevice->frameLatencyAcquired =
+                WaitForSingleObjectEx(d3dDevice->frameLatencyWaitableObject, 100, FALSE) == WAIT_OBJECT_0;
         }
     }
 
@@ -999,10 +1116,9 @@ extern "C"
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
         if (d3dDevice && d3dDevice->fence.Get() != nullptr) {
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            if (d3dDevice->fence->GetCompletedValue() < fenceValue) {
-                d3dDevice->fence->SetEventOnCompletion(fenceValue, d3dDevice->fenceEvent);
-                WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not wait for Direct3D composition.");
+                return;
             }
         }
         DwmFlush();
@@ -1016,9 +1132,18 @@ extern "C"
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
         if (d3dDevice && d3dDevice->fence.Get() != nullptr) {
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue);
+            if (!d3dDevice->signalFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not retire a discarded Direct3D frame.");
+            }
         }
+    }
+
+    JNIEXPORT jboolean JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_isWindowMoving(
+        JNIEnv *, jobject, jlong handle, jboolean withVsync)
+    {
+        auto *state = fromJavaPointer<LiveResizeState *>(handle);
+        const ULONGLONG until = state->moveActiveUntil.load(std::memory_order_relaxed);
+        return until != 0 && (withVsync || GetTickCount64() < until);
     }
 
     // Arms the WM_PAINT hold path. Repeated calls coalesce into one update region, so no explicit gate is needed.
@@ -1034,22 +1159,23 @@ extern "C"
     {
         __try {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            for (int i = 0; i < BuffersCount; i++)
-            {
-                if (d3dDevice->fence->GetCompletedValue() < d3dDevice->fenceValues[i])
-                {
-                    d3dDevice->fence->SetEventOnCompletion(d3dDevice->fenceValues[i], d3dDevice->fenceEvent);
-                    WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
-                }
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not retire Direct3D buffers before resize.");
+                return;
+            }
+            for (int i = 0; i < BuffersCount; i++) {
                 d3dDevice->buffers[i].Reset();
             }
-            d3dDevice->swapChain->ResizeBuffers(
+            const HRESULT result = d3dDevice->swapChain->ResizeBuffers(
                 BuffersCount,
                 width,
                 height,
                 DXGI_FORMAT_R8G8B8A8_UNORM,
                 d3dDevice->swapChainFlags
             );
+            if (FAILED(result)) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not resize the Direct3D back buffers.");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -1064,9 +1190,11 @@ extern "C"
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
             // 1 value in [Present(1, 0)] enables vblank wait so this is how vertical sync works in DirectX.
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->swapChain->Present((int)isVsyncEnabled, 0);
-            d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue);
+            const HRESULT result = d3dDevice->swapChain->Present((int)isVsyncEnabled, 0);
+            d3dDevice->frameLatencyAcquired = false;
+            if (!d3dDevice->signalFrame() || FAILED(result)) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not present a Direct3D frame.");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -1086,15 +1214,16 @@ extern "C"
     {
         __try {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->bufferIndex = d3dDevice->swapChain->GetCurrentBackBufferIndex();
-            if (d3dDevice->fence->GetCompletedValue() < fenceValue)
-            {
-                d3dDevice->fence->SetEventOnCompletion(fenceValue, d3dDevice->fenceEvent);
-                WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+            const UINT index = d3dDevice->swapChain->GetCurrentBackBufferIndex();
+            if (index >= BuffersCount) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Invalid Direct3D buffer index.");
+                return 0;
             }
-            d3dDevice->fenceValues[d3dDevice->bufferIndex] = fenceValue + 1;
-            return d3dDevice->bufferIndex;
+            if (!d3dDevice->waitForLastFrame()) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not acquire a Direct3D back buffer.");
+                return 0;
+            }
+            return index;
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -1128,16 +1257,24 @@ extern "C"
         JNIEnv *env, jobject renderer, jlong windowPtr, jlong contentPtr, jboolean engageOnMove)
     {
         HWND top = GetAncestor(fromJavaPointer<HWND>(windowPtr), GA_ROOT);
-        if (!top) return 0;
-        if (liveResizeStateFor(top)) return 0; // a second install would capture our own proc and recurse forever
+        HWND content = fromJavaPointer<HWND>(contentPtr);
+        // A previous hook can still be forwarding under another subclass on either HWND.
+        if (!top || !content || content == top || liveResizeStateFor(top) || liveResizeStateFor(content)) return 0;
 
         LiveResizeState *state = new LiveResizeState();
         state->frameHwnd = top;
-        state->contentHwnd = fromJavaPointer<HWND>(contentPtr);
+        state->contentHwnd = content;
         state->renderer = env->NewGlobalRef(renderer);
         state->engageOnMove = engageOnMove == JNI_TRUE;
-        state->originalProc = installWndProcHook(top, state, LiveResizeWndProc);
-        state->originalContentProc = installWndProcHook(state->contentHwnd, state, LiveResizeContentWndProc);
+        // Install the passive child hook first. A partial installation must never drive frames.
+        const bool hooked = state->renderer &&
+            installWndProcHook(content, state, LiveResizeContentWndProc, state->originalContentProc);
+        if (!hooked || !installWndProcHook(top, state, LiveResizeWndProc, state->originalProc)) {
+            state->detached = true;
+            state->deleteOnDrain = !hooked || uninstallWndProcHook(content, LiveResizeContentWndProc, state->originalContentProc);
+            releaseResizeState(state);
+            return 0;
+        }
         return toJavaPointer(state);
     }
 
@@ -1146,19 +1283,12 @@ extern "C"
     {
         LiveResizeState *state = fromJavaPointer<LiveResizeState *>(handle);
         if (!state) return;
+        state->detached = true;
         const bool frameUnhooked = uninstallWndProcHook(state->frameHwnd, LiveResizeWndProc, state->originalProc);
         const bool contentUnhooked =
             uninstallWndProcHook(state->contentHwnd, LiveResizeContentWndProc, state->originalContentProc);
-        // A proc we couldn't unlink is still in the window's chain, so the state has to outlive us for it to forward
-        // through. So instead of deleting the state, we mark it as detached. It leaks the state object, but it's
-        // better than the alternative
-        state->detached = !frameUnhooked || !contentUnhooked;
-        if (state->renderer) env->DeleteGlobalRef(state->renderer);
-        state->renderer = nullptr;
-        if (!state->detached)
-        {
-            delete state;
-        }
+        state->deleteOnDrain = frameUnhooked && contentUnhooked;
+        releaseResizeState(state);
     }
 }
 

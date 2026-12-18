@@ -31,38 +31,42 @@ extern "C"
         JNIEnv *env, jobject invoker, jlong doneEventPtr)
     {
         HANDLE doneEvent = fromJavaPointer<HANDLE>(doneEventPtr);
+        const bool wasPumping = tlsPumpingEdt;
         tlsPumpingEdt = true;
         bool completed = false;
         ULONGLONG deadline = GetTickCount64() + kPumpTimeoutMs;
         for (;;)
         {
             ULONGLONG now = GetTickCount64();
-            DWORD waitMs = now >= deadline ? 0 : (DWORD)(deadline - now);
+            if (now >= deadline) {
+                completed = WaitForSingleObject(doneEvent, 0) == WAIT_OBJECT_0;
+                break;
+            }
+            DWORD waitMs = (DWORD)(deadline - now);
             DWORD r = MsgWaitForMultipleObjectsEx(1, &doneEvent, waitMs, QS_SENDMESSAGE | QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
             if (r == WAIT_OBJECT_0) { completed = true; break; }
-            if (r == WAIT_TIMEOUT) break;
+            if (r != WAIT_OBJECT_0 + 1) break;
             MSG msg;
-            bool quitting = false;
+            // Recheck the completion event and deadline after each dispatch. The toolkit can
+            // keep posting work during shutdown even after the EDT has finished our task.
             // PM_QS_SENDMESSAGE is REQUIRED, not redundant: naming any PM_QS_* value switches PeekMessage from
             // "process every class" to "process only these", so PM_QS_POSTMESSAGE alone never dispatches a pending
             // SENT message. It just leaves QS_SENDMESSAGE set, which re-wakes the wait above immediately
             // (MWMO_INPUTAVAILABLE) — a 100%-CPU spin with the sender blocked until the timeout.
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE))
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE))
             {
                 if (msg.message == WM_QUIT)
                 {
                     // Re-post so the outer modal loop still tears down, and stop waiting: the EDT may be shutting
                     // down too, in which case the task never completes.
                     PostQuitMessage((int)msg.wParam);
-                    quitting = true;
                     break;
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if (quitting) break;
         }
-        tlsPumpingEdt = false;
+        tlsPumpingEdt = wasPumping;
         // After bailing out the task is still pending and will SetEvent when it runs, so leak the handle rather than
         // risk signaling a recycled one.
         if (completed) CloseHandle(doneEvent);

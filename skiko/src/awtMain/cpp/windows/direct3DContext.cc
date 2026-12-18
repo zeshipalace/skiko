@@ -46,20 +46,53 @@ extern "C"
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    // Present and this submission share the device queue. The next frame can be recorded on
+    // the EDT while the GPU executes this one; finish the submission before reusing its resources.
+    JNIEXPORT void JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_submitMoveFrame(
+        JNIEnv *env, jobject, jlong contextPtr, jlong surfacePtr)
+    {
+        __try
+        {
+            SkSurface *surface = fromJavaPointer<SkSurface *>(surfacePtr);
+            GrDirectContext *context = fromJavaPointer<GrDirectContext *>(contextPtr);
+            if (!context->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo()).fSuccess ||
+                !context->submit(GrSyncCpu::kNo)) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not submit the Direct3D move frame.");
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            throwJavaRenderExceptionByExceptionCode(env, __FUNCTION__, GetExceptionCode());
+        }
+    }
+
     JNIEXPORT jlong JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_flush(
         JNIEnv *env,
         jobject renderer,
         jlong contextPtr,
         jlong surfacePtr,
         jlong purgeableResourceCacheLimit,
-        jlong frameStartNanos)
+        jlong frameStartNanos,
+        jboolean waitForGpu)
     {
         __try
         {
-            SkSurface *surface = fromJavaPointer<SkSurface *>(surfacePtr);
             GrDirectContext *context = fromJavaPointer<GrDirectContext *>(contextPtr);
-            context->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo());
-            context->submit(GrSyncCpu::kYes);
+            // A move frame already submitted by submitMoveFrame only needs the wait and cache trim.
+            if (surfacePtr) {
+                SkSurface *surface = fromJavaPointer<SkSurface *>(surfacePtr);
+                if (!context->flush(surface, SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo()).fSuccess) {
+                    throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not flush the Direct3D frame.");
+                    return 0;
+                }
+            }
+            if (!waitForGpu && !surfacePtr) {
+                // The device queue fence has completed. Process Skia callbacks without
+                // a second synchronous submit. Only unlocked resources are purgeable.
+                context->checkAsyncWorkCompletion();
+            } else if (!context->submit(GrSyncCpu::kYes)) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Could not complete the Direct3D frame.");
+                return 0;
+            }
             if (purgeableResourceCacheLimit < 0) {
                 return 0;
             }
