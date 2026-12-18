@@ -181,6 +181,10 @@ actual open class SkiaLayer internal constructor(
             }
 
             override fun ancestorMoved(event: AncestorEvent?) {
+                // Moving the top-level window preserves the layer's position inside it. On Windows
+                // convertPoint would synchronously query the moving native window twice per event.
+                if (event?.ancestor is Window && hostOs == OS.Windows && renderApi == GraphicsApi.DIRECT3D) return
+
                 val newPosition = computePositionInWindow()
                 if ((positionInWindow != null) && (positionInWindow != newPosition)) {
                     revalidate()
@@ -457,6 +461,9 @@ actual open class SkiaLayer internal constructor(
     }
 
     override fun doLayout() {
+        // A synchronous DirectComposition resize has already positioned the heavyweight
+        // child in physical pixels. Keep laying out Compose, avoiding a second native resize.
+        if ((frameDriver?.renderer as? Direct3DRenderer)?.managesCanvasBounds == true) return
         Logger.debug { "doLayout on $this" }
         backedLayer.setBounds(
             0,
@@ -743,11 +750,15 @@ actual open class SkiaLayer internal constructor(
         } catch (_: CancellationException) {
             // ignore
         } catch (e: RenderException) {
-            if (!isDisposed) {
-                Logger.warn(e) { "Exception in draw scope" }
-                frameDriverManager.findNextWorkingRenderApi()
-                frameDriver?.renderImmediately()
-            }
+            handleRenderException(e)
+        }
+    }
+
+    internal fun handleRenderException(e: RenderException) {
+        if (!isDisposed) {
+            Logger.warn(e) { "Exception in draw scope" }
+            frameDriverManager.findNextWorkingRenderApi()
+            frameDriver?.renderImmediately()
         }
     }
 
