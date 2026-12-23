@@ -163,6 +163,12 @@ class SkikoProperties(private val myProject: Project) {
     val targetArch: Arch
         get() = myProject.findProperty("skiko.arch")?.toString()?.let(Arch::byName) ?: hostArch
 
+    // Opt in only for a Windows runtime build. Leave Kotlin/Native and the host toolchain alone.
+    val windowsCrossRoot: File? = myProject.findProperty("skiko.windows.crossRoot")?.let {
+        File(it.toString()).also { root -> require(root.isAbsolute && root.isDirectory) { "Invalid xwin root: $root" } }
+    }
+    val awtTargetOs: OS get() = if (windowsCrossRoot != null) OS.Windows else hostOs
+
     val includeTestHelpers: Boolean
         get() = !isRelease
 

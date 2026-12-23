@@ -1,7 +1,7 @@
 # Multi-architecture Dockerfile for building Skiko on Linux, compatible with GLIBC 2.26
 # Supports both amd64 (x64) and arm64 architectures
 
-FROM amazonlinux:2
+FROM amazonlinux:2 AS desktop
 ARG TARGETARCH
 
 # Install basic & development tools
@@ -59,33 +59,6 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     find $JAVA_BASE -type d -maxdepth 1 -name "$JAVA_PATTERN" -exec mv {} $JAVA_HOME \; && \
     rm $JAVA_ARCHIVE
 
-# Install Android SDK
-ENV ANDROID_SDK_ROOT=/android/sdk
-ENV CMD_TOOLS_VERSION=13114758
-ENV CMD_TOOLS_ROOT=$ANDROID_SDK_ROOT/cmdline-tools/$CMD_TOOLS_VERSION
-ENV SDK_MANAGER=$CMD_TOOLS_ROOT/bin/sdkmanager
-RUN mkdir -p $CMD_TOOLS_ROOT && \
-    export CMD_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-${CMD_TOOLS_VERSION}_latest.zip" && \
-    wget $CMD_TOOLS_URL -O /tmp/cmd-tools.zip && \
-    unzip /tmp/cmd-tools.zip -d /tmp/cmd-tools && \
-    rm /tmp/cmd-tools.zip && \
-    mv /tmp/cmd-tools/cmdline-tools/* $CMD_TOOLS_ROOT/ && \
-    rm -rf /tmp/cmd-tools
-ENV ANDROID_PLATFORM=android-33
-RUN yes | $SDK_MANAGER --licenses && \
-    $SDK_MANAGER "platforms;$ANDROID_PLATFORM" && \
-    cd $ANDROID_SDK_ROOT/platforms/$ANDROID_PLATFORM && \
-    ls -1 | grep -v android.jar | xargs rm -rf
-ENV NDK_VERSION=29.0.14206865
-RUN $SDK_MANAGER "ndk;$NDK_VERSION" && \
-    cd $ANDROID_SDK_ROOT/ndk/$NDK_VERSION && \
-    ls -1 | grep -v toolchains | xargs rm -rf
-
-# Install chromium tools
-ENV DEPOT_TOOLS=/usr/depot_tools
-ENV PATH=$DEPOT_TOOLS:$PATH
-RUN git clone 'https://chromium.googlesource.com/chromium/tools/depot_tools.git' $DEPOT_TOOLS
-
 # Install cross-compilation toolchain for ARM64
 # This cross-compilation setup is required because Kotlin/Native doesn't support
 # Linux ARM64 as a HOST platform (only as a target). When cross-compiling from x64 to ARM64,
@@ -115,4 +88,35 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
     fi
 
 ENV LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
+ENV JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"
+
+# The desktop release path only needs the toolchains above.
+FROM desktop AS full
+# Install Android SDK
+ENV ANDROID_SDK_ROOT=/android/sdk
+ENV CMD_TOOLS_VERSION=13114758
+ENV CMD_TOOLS_ROOT=$ANDROID_SDK_ROOT/cmdline-tools/$CMD_TOOLS_VERSION
+ENV SDK_MANAGER=$CMD_TOOLS_ROOT/bin/sdkmanager
+RUN mkdir -p $CMD_TOOLS_ROOT && \
+    export CMD_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-${CMD_TOOLS_VERSION}_latest.zip" && \
+    wget $CMD_TOOLS_URL -O /tmp/cmd-tools.zip && \
+    unzip /tmp/cmd-tools.zip -d /tmp/cmd-tools && \
+    rm /tmp/cmd-tools.zip && \
+    mv /tmp/cmd-tools/cmdline-tools/* $CMD_TOOLS_ROOT/ && \
+    rm -rf /tmp/cmd-tools
+ENV ANDROID_PLATFORM=android-33
+RUN yes | $SDK_MANAGER --licenses && \
+    $SDK_MANAGER "platforms;$ANDROID_PLATFORM" && \
+    cd $ANDROID_SDK_ROOT/platforms/$ANDROID_PLATFORM && \
+    ls -1 | grep -v android.jar | xargs rm -rf
+ENV NDK_VERSION=29.0.14206865
+RUN $SDK_MANAGER "ndk;$NDK_VERSION" && \
+    cd $ANDROID_SDK_ROOT/ndk/$NDK_VERSION && \
+    ls -1 | grep -v toolchains | xargs rm -rf
+
+# Install chromium tools
+ENV DEPOT_TOOLS=/usr/depot_tools
+ENV PATH=$DEPOT_TOOLS:$PATH
+RUN git clone 'https://chromium.googlesource.com/chromium/tools/depot_tools.git' $DEPOT_TOOLS
+
 ENV JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF"

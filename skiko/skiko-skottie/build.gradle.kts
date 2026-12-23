@@ -52,7 +52,6 @@ import org.jetbrains.skiko.build.utils.Arch
 import org.jetbrains.skiko.build.utils.OS
 import org.jetbrains.skiko.build.utils.SkikoArtifacts
 import org.jetbrains.skiko.build.utils.SkikoProperties
-import org.jetbrains.skiko.build.utils.hostOs
 import org.jetbrains.skiko.build.utils.wasmImports
 
 plugins {
@@ -78,7 +77,7 @@ val skikoSkottieArtifacts = SkikoArtifacts(
     pomDescription = "Kotlin Skia Skottie bindings",
 )
 val buildType = skiko.buildType
-val targetOs = hostOs
+val targetOs = skiko.awtTargetOs
 val targetArch = skiko.targetArch
 val coreProject = project(":")
 
@@ -106,7 +105,7 @@ val skikoSkottieProjectContext = SkikoProjectContext(
     kind = SkikoModuleKind.EXTENSION,
     artifacts = skikoSkottieArtifacts,
     windowsSdkPathProvider = {
-        findWindowsSdkPaths(gradle, targetArch)
+        findWindowsSdkPaths(gradle, targetArch, skiko.windowsCrossRoot)
     },
     additionalRuntimeLibraries = emptyList(),
     configureDependencies = skottieDependencies

@@ -1,0 +1,57 @@
+plugins { id 'maven-publish' }
+
+// Republish staged Maven files without recompiling a different tree, losing Gradle
+// variants, or letting the upload task regenerate a dependency-free POM.
+def versionId = providers.gradleProperty('releaseVersion').get()
+def stage = file(providers.gradleProperty('stage').get())
+def destination = providers.gradleProperty('testRepository').orNull
+def modules = providers.gradleProperty('modules').get().split(',').toList()
+def heads = [:]
+publishing {
+    repositories {
+        maven {
+            name = 'distribution'
+            if (destination != null) {
+                url = file(destination).toURI()
+            } else {
+                if (System.getenv('VOXZEN_VERIFIED_UPLOAD') != versionId) {
+                    throw new GradleException('Use ci/voxzen_release.py local')
+                }
+                url = uri('https://maven.pkg.github.com/zeshipalace/skiko')
+                credentials {
+                    username = providers.environmentVariable('VOXZEN_UPLOAD_USER').get()
+                    password = providers.environmentVariable('VOXZEN_UPLOAD_TOKEN').get()
+                }
+            }
+        }
+    }
+    publications {
+        modules.eachWithIndex { module, index ->
+            def prefix = "$module-$versionId".toString()
+            def folder = new File(stage, "org/jetbrains/skiko/$module/$versionId")
+            def pomFile = new File(folder, "${prefix}.pom")
+            if (!pomFile.isFile()) throw new GradleException("Missing POM: $module")
+            heads["generatePomFileForPart${index}Publication".toString()] = pomFile
+            create("part$index", MavenPublication) {
+                groupId = 'org.jetbrains.skiko'
+                artifactId = module
+                version = versionId
+                folder.listFiles().sort { it.name }.each { candidate ->
+                    def suffix = candidate.name.substring(prefix.length())
+                    if (suffix ==~ /(-[A-Za-z0-9_-]+)?\.(jar|module|klib|json)/) {
+                        artifact(candidate) {
+                            extension = suffix.substring(suffix.lastIndexOf('.') + 1)
+                            if (suffix.startsWith('-')) classifier = suffix.substring(1, suffix.lastIndexOf('.'))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+tasks.withType(GenerateMavenPom).configureEach {
+    def original = heads[name]
+    inputs.file(original)
+    doLast { task -> task.destination.bytes = original.bytes }
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skiko 发布与 Voxzen 升级"
+  short_description: "用 Mac 本地工具链或 GitHub Actions 发布 Skiko，验包并同步 Voxzen"
+  default_prompt: "使用 $skiko-fork-release 检查 Skiko 版本，用 Mac 本地构建上传，验收通过后更新 Voxzen。"

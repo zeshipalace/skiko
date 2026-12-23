@@ -26,7 +26,26 @@ private const val ENV_SKIKO_VSBT_PATH = "SKIKO_VSBT_PATH"
 private const val ENV_SKIKO_VSBT_VERSION = "SKIKO_VSBT_VERSION"
 private const val ENV_SKIKO_WINDOWS_SDK_VERSION = "SKIKO_WINDOWS_SDK_VERSION"
 
-fun findWindowsSdkPaths(gradle: Gradle, arch: Arch): WindowsSdkPaths {
+fun findWindowsSdkPaths(gradle: Gradle, arch: Arch, crossRoot: File? = null): WindowsSdkPaths {
+    if (crossRoot != null) {
+        val target = when (arch) {
+            Arch.X64 -> "x86_64"
+            Arch.Arm64 -> "aarch64"
+            else -> error("Unsupported Windows architecture: $arch")
+        }
+        fun directories(vararg names: String) = names.map { name ->
+            crossRoot.resolve(name).also { require(it.isDirectory) { "Missing xwin directory: $it" } }
+        }
+        val suffix = if (hostOs.isWindows) ".exe" else ""
+        return WindowsSdkPaths(
+            compiler = File("clang-cl$suffix"),
+            linker = File("lld-link$suffix"),
+            dumpbin = File("llvm-nm"),
+            includeDirs = directories("crt/include", "sdk/include/um", "sdk/include/shared", "sdk/include/ucrt", "sdk/include/winrt"),
+            libDirs = directories("crt/lib/$target", "sdk/lib/um/$target", "sdk/lib/ucrt/$target"),
+            toolchainVersion = VersionNumber.UNKNOWN
+        )
+    }
     check(hostOs.isWindows) { "Unexpected host os: $hostOs, expected: ${OS.Windows}" }
 
     val hostPlatform = host()

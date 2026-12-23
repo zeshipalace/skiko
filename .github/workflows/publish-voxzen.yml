@@ -1,4 +1,9 @@
 name: Voxzen Publish
+run-name: Voxzen ${{ inputs.version }} / ${{ inputs.scope }}
+
+concurrency:
+  group: voxzen-publish-${{ inputs.version }}
+  cancel-in-progress: false
 
 # Voxzen fork: 发布 skiko artifacts 到 GitHub Packages(https://maven.pkg.github.com/zeshipalace/skiko)
 # 手动触发。发布前必须先递增 skiko/gradle.properties 中 deploy.version 的 -voxzen.N 尾号,
@@ -20,6 +25,14 @@ name: Voxzen Publish
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Exact deploy.version from skiko/gradle.properties'
+        required: true
+        type: string
+      expected_sha:
+        description: 'Full reviewed commit SHA on voxzen'
+        required: true
+        type: string
       scope:
         description: 'Artifacts to build or publish (use windows-dry-run for native validation before publishing)'
         required: true
@@ -37,7 +50,24 @@ permissions:
   packages: write
 
 jobs:
+  preflight:
+    name: 'Verify revision, version and available publication slots'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          SCOPE: ${{ inputs.scope }}
+        run: python3 -B ci/voxzen_release.py guard "$VERSION" --sha "$EXPECTED_SHA" --scope "$SCOPE"
+
   verify-ios:
+    needs: preflight
     if: inputs.scope == 'all' || inputs.scope == 'portable'
     name: 'Build and verify iOS KLIBs'
     runs-on: macos-26
@@ -129,8 +159,8 @@ jobs:
               publishSkikoJvmRuntimeLinuxArm64PublicationToVoxzenGitHubPackagesRepository
 
   publish-windows:
-    needs: verify-ios
-    if: ${{ always() && (inputs.scope == 'windows' || inputs.scope == 'windows-dry-run' || (inputs.scope == 'all' && needs.verify-ios.result == 'success')) }}
+    needs: [preflight, verify-ios]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (inputs.scope == 'windows' || inputs.scope == 'windows-dry-run' || (inputs.scope == 'all' && needs.verify-ios.result == 'success')) }}
     name: 'Publish Windows runtimes'
     runs-on: windows-2022
     steps:
@@ -197,9 +227,9 @@ jobs:
             publishSkikoJvmRuntimeWindowsArm64PublicationToVoxzenGitHubPackagesRepository
 
   publish-macos:
-    needs: verify-ios
+    needs: [preflight, verify-ios]
     # 恢复模式仅补发缺失的 Apple 构件，发布前在同一个 runner 验证 iOS KLIB
-    if: ${{ !cancelled() && (inputs.scope == 'macos-recovery' || ((inputs.scope == 'all' || inputs.scope == 'portable') && needs.verify-ios.result == 'success')) }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (inputs.scope == 'macos-recovery' || ((inputs.scope == 'all' || inputs.scope == 'portable') && needs.verify-ios.result == 'success')) }}
     name: 'Publish macOS runtimes'
     runs-on: ${{ inputs.scope == 'macos-recovery' && 'xcode-27' || 'macos-26' }}
     steps:
@@ -272,3 +302,19 @@ jobs:
             -Pskiko.awt.enabled=true \
             -Pskiko.arch=x64 \
             publishSkikoJvmRuntimeMacosX64PublicationToVoxzenGitHubPackagesRepository
+
+  verify-published:
+    name: 'Read back Maven metadata, JARs and KLIBs'
+    needs: [preflight, publish-linux, publish-linux-arm64, publish-windows, publish-macos]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && inputs.scope != 'windows-dry-run' && !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          SCOPE: ${{ inputs.scope }}
+        run: python3 -B ci/voxzen_release.py verify "$VERSION" --scope "$SCOPE"

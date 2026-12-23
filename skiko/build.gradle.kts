@@ -60,7 +60,6 @@ import org.jetbrains.skiko.build.utils.Arch
 import org.jetbrains.skiko.build.utils.OS
 import org.jetbrains.skiko.build.utils.SkikoArtifacts
 import org.jetbrains.skiko.build.utils.SkikoProperties
-import org.jetbrains.skiko.build.utils.hostOs
 import org.jetbrains.skiko.build.utils.joinToTitleCamelCase
 import org.jetbrains.skiko.build.utils.wasmImports
 
@@ -83,7 +82,7 @@ apply<WasmImportsGeneratorForTestCompilerPluginSupportPlugin>()
 
 val skiko = SkikoProperties(rootProject)
 val buildType = skiko.buildType
-val targetOs = hostOs
+val targetOs = skiko.awtTargetOs
 val targetArch = skiko.targetArch
 val skikoArtifacts = SkikoArtifacts()
 
@@ -237,7 +236,7 @@ val skikoProjectContext = SkikoProjectContext(
     kind = SkikoModuleKind.CORE,
     artifacts = skikoArtifacts,
     windowsSdkPathProvider = {
-        findWindowsSdkPaths(gradle, targetArch)
+        findWindowsSdkPaths(gradle, targetArch, skiko.windowsCrossRoot)
     },
     additionalRuntimeLibraries = project.registerAdditionalLibraries(targetOs, targetArch, skiko, skikoArtifacts),
     configureDependencies = coreDependencies

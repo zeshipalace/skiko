@@ -1,0 +1,37 @@
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+
+gradle.beforeProject { project ->
+    if (project.path != ':desktopApp') return
+    project.tasks.register('verifyVoxzenSkiko') {
+        doLast {
+            def version = project.providers.gradleProperty('voxzen.skiko.version').get()
+            def osName = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+            def os = osName.contains('windows') ? 'windows' : (osName.contains('mac') ? 'macos' : 'linux')
+            def arch = System.getProperty('os.arch') in ['aarch64', 'arm64'] ? 'arm64' : 'x64'
+            def expected = ['skiko-awt', "skiko-awt-runtime-$os-$arch".toString()] as Set
+            def hashes = new JsonSlurper().parse(new File(project.providers.gradleProperty('voxzenCheckedHashes').get()))
+            def configuration = project.configurations.findByName('composeHotReloadDevRuntimeClasspath')
+            if (configuration == null || !configuration.canBeResolved) {
+                configuration = project.configurations.getByName('runtimeClasspath')
+            }
+            def matches = configuration.incoming.artifactView {
+                componentFilter { id ->
+                    id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier &&
+                        id.group == 'org.jetbrains.skiko' && expected.contains(id.module)
+                }
+            }.artifacts.artifacts
+            if (matches.size() != 2 || (matches.collect { it.id.componentIdentifier.module } as Set) != expected) {
+                throw new GradleException("Expected exactly $expected in $configuration.name")
+            }
+            matches.each { item ->
+                def id = item.id.componentIdentifier
+                def actual = MessageDigest.getInstance('SHA-256').digest(item.file.bytes).encodeHex().toString()
+                if (id.version != version || hashes[id.module][item.file.name] != actual) {
+                    throw new GradleException("Voxzen does not resolve the verified file for $id")
+                }
+                println "Verified $configuration.name $id $actual"
+            }
+        }
+    }
+}

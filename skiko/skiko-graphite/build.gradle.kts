@@ -37,7 +37,6 @@ import org.jetbrains.skiko.build.utils.OS
 import org.jetbrains.skiko.build.utils.SkiaBuildType
 import org.jetbrains.skiko.build.utils.SkikoArtifacts
 import org.jetbrains.skiko.build.utils.SkikoProperties
-import org.jetbrains.skiko.build.utils.hostOs
 
 plugins {
     kotlin("multiplatform")
@@ -48,7 +47,7 @@ plugins {
 }
 
 val skiko = SkikoProperties(rootProject)
-val targetOs = hostOs
+val targetOs = skiko.awtTargetOs
 val targetArch = skiko.targetArch
 val coreProject = project(":")
 val graphiteArtifacts = SkikoArtifacts(
@@ -99,7 +98,7 @@ val graphiteProjectContext = SkikoProjectContext(
     kind = SkikoModuleKind.EXTENSION,
     artifacts = graphiteArtifacts,
     windowsSdkPathProvider = {
-        findWindowsSdkPaths(gradle, targetArch)
+        findWindowsSdkPaths(gradle, targetArch, skiko.windowsCrossRoot)
     },
     additionalRuntimeLibraries = emptyList(),
     configureDependencies = graphiteDependencies,

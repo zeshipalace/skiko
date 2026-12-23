@@ -16,8 +16,10 @@ internal class SymbolExtractor(
         require(type == SymbolType.DefinedGlobal || type == SymbolType.Undefined) {
             "Symbol extraction does not support ${type.name} symbols"
         }
-        return when (os) {
-            OS.Linux, OS.Android, OS.MacOS, OS.IOS, OS.TVOS -> {
+        // llvm-nm understands COFF and uses the same POSIX output as the Linux toolchain.
+        return when {
+            os == OS.Wasm -> error("Symbol extraction does not support ${os.name} target")
+            os != OS.Windows || command == listOf("llvm-nm") -> {
                 val nmCommand = nmCommand(type)
                 val output = run(nmCommand.command, nmCommand.args + actualFiles.map { it.absolutePath })
                 parseNmPosix(output)
@@ -25,7 +27,7 @@ internal class SymbolExtractor(
                     .mapTo(mutableSetOf()) { it.name }
             }
 
-            OS.Windows -> {
+            else -> {
                 val output = run(
                     command,
                     listOf("/SYMBOLS") + actualFiles.map { it.absolutePath }
@@ -34,8 +36,6 @@ internal class SymbolExtractor(
                     .filter { it.type == type }
                     .mapTo(mutableSetOf()) { it.name }
             }
-
-            OS.Wasm -> error("Symbol extraction does not support ${os.name} target")
         }
     }
 
@@ -44,7 +44,7 @@ internal class SymbolExtractor(
             SymbolType.Undefined -> listOf("-P", "-u")
             SymbolType.DefinedGlobal -> when (os) {
                 OS.MacOS, OS.IOS, OS.TVOS -> listOf("-P", "-g", "-U")
-                OS.Linux, OS.Android -> listOf("-P", "-g", "--defined-only")
+                OS.Linux, OS.Android, OS.Windows -> listOf("-P", "-g", "--defined-only")
                 else -> error("nm symbol extraction does not support ${os.name} target")
             }
         }

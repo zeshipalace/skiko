@@ -111,26 +111,48 @@ Voxzen Windows 配置使用 `8M`,其它调用方仍保持默认 `0`。独立预�
 
 注意:不要省略 `-Pdeploy.release=true`(省略会追加 `-SNAPSHOT` 后缀,与 Voxzen 锁定的版本号对不上)。
 
-## 发布到 GitHub Packages(共享 / CI 全平台)
+## 发布到 GitHub Packages
 
-1. `skiko/gradle.properties` 中 `deploy.version` 尾号 +1(GPR 不允许覆盖同版本)
-2. 本机构建验证通过后提交并推送 `voxzen` 分支
-3. 在 GitHub Actions 手动运行 `Voxzen Publish` workflow(`.github/workflows/publish-voxzen.yml`),一次运行发布全部 6 个桌面 AWT 平台和 iOS ARM64 真机及模拟器产物:
-   - `verify-ios`:先在 macOS 构建两个 iOS KLIB 到构建仓库,检查 Skia 和 bridge 原生归档及 ARM64 架构;失败时不启动全平台发布
-   - `publish-linux`:docker `linux-compat` 镜像内发布全部公共产物(skiko、skiko-awt、skiko-awt-runtime 等)+ linux-x64 runtime(旧 glibc 基线,可对外分发)
-   - `publish-linux-arm64`:`ubuntu-24.04-arm` runner + `linux-compat` 镜像(**ARM runner 只对公开仓库免费**)
-   - `publish-windows`:windows-2022,x64 本机编译 + arm64 MSVC 交叉编译
-   - `publish-macos`:macos-26(桌面 arm64 本机 + x64 工具链交叉编译,以及 iOS ARM64 真机和模拟器 KLIB)
-   - Linux 作业发布公共元数据时跳过两个 iOS publication,由 macOS 作业发布完整的 iOS 原生库,避免同版本重复推送
-   - 发布任务并行执行,GitHub Packages 不支持跨模块原子发布;发布失败后须核对各模块状态,不得覆盖已有版本
-   - 首次运行会先在 CI 本地构建 docker 镜像(ghcr 无 `linux-compat:voxzen` tag 时自动 build,较耗时);可提前跑 `Docker Publish` workflow 预热镜像
-4. Voxzen 仓库 `gradle.properties` 更新 `voxzen.skiko.version` 为新版本号
+从仓库根目录调用 [skiko-fork-release](.agents/skills/skiko-fork-release/SKILL.md)。两条路线都从已经推送到 `zeshipalace/skiko` 的 `voxzen` 提交发布。先用 `python3 -B ci/voxzen_release.py plan` 查看分支和版本，确定新版本后更新 `skiko/gradle.properties` 的 `deploy.version` 并审核提交。新版本不能覆盖已有构件。以下命令中的 `version` 是本次确定的完整版本号。
 
-也可以只发 Linux 侧(本机或 CI):
-```bash
-./gradlew -p skiko publishToVoxzenGitHubPackages -Pdeploy.release=true
+### Mac 本地构建上传
+
+交叉编译方向取决于目标工具链。Mac 可以用 Windows SDK 和 LLVM 生成 Windows DLL。反向在 Windows 上构建 Skiko 的 Apple 产物仍缺少 Xcode、Apple SDK 和本项目的 Kotlin/Native 互操作支持。Windows 可以发起调度，Apple 构建需在 Mac 上执行。
+
+在 Apple Silicon Mac 上准备原生 ARM64 Python 3.10+、JDK 21、已选定的完整 Xcode、Docker Desktop（能运行 linux/amd64 和 linux/arm64）、LLVM 工具 `clang-cl`、`lld-link`、`llvm-nm` 和 `llvm-objcopy`。使用 [xwin](https://github.com/Jake-Shadle/xwin) 准备已获许可的 Windows CRT 和 SDK，按其默认 splat 目录布局保留 x86_64 和 aarch64 两种架构。使用近期 SDK 的 D3D12 头文件。准备一个解压后的 Windows JDK 21 供 JNI 头文件使用，不执行 Windows Java。Windows SDK、JDK 和本机构建临时目录的路径需避开空格。
+
+```sh
+# 根据本机实际安装位置配置。Homebrew 安装时 LLVM 和 LLD 可分别提供。
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+export DEVELOPER_DIR="$(xcode-select -p)"
+export SKIKO_XWIN_ROOT="$HOME/SDK/xwin"
+export SKIKO_WINDOWS_JDK="$HOME/SDK/windows-jdk-21"
+# 首次准备工具链时由开发者查看并接受适用的许可
+xwin --cache-dir "$HOME/Library/Caches/xwin" --arch x86_64,aarch64 splat --output "$SKIKO_XWIN_ROOT"
+python3 -B ci/voxzen_release.py doctor
+python3 -B ci/voxzen_release.py build "$version"
+python3 -B ci/voxzen_release.py local "$version" --resume
 ```
-凭据:gradle property `gpr.user`/`gpr.key`,或环境变量 `GITHUB_ACTOR`/`GITHUB_TOKEN`
+
+也可直接执行 `local "$version"` 一次完成构建和上传。仅构建无需发布凭据。Xcode 构建两种 Mac runtime 和 iOS 真机、模拟器 KLIB。Windows 使用 `-Pskiko.windows.crossRoot` 显式选择 LLVM 和 MSVC ABI，未指定时沿用原来的宿主构建。Linux 使用本仓库 `linux-compat` Dockerfile，x64 同时生成公共构件。源代码来自每次独立展开的同一提交，容器不挂载宿主凭据。清单和产物保存在 `skiko/build/voxzen-releases/<版本>-<SHA>`，执行恢复前不要清理该目录。交叉构建的二进制仍需在对应系统验证运行行为。
+
+中断后保留原目录，先核对提交号并用下方 `verify` 比对远端。若仅缺少整个模块，`local "$version" --resume` 会跳过完全匹配的模块。单个模块只上传了部分文件或摘要有差异时停止。详见[恢复条件](.agents/skills/skiko-fork-release/references/publish.md#中断恢复)。
+
+### GitHub Actions
+
+使用 `python3 -B ci/voxzen_release.py ci "$version"` 调度 [Voxzen Publish](.github/workflows/publish-voxzen.yml)。加 `--resume` 查看同一个运行并等待验收。手动调度时填写已核对的版本和完整提交号。工作流核对来源、并发范围和目标模块，先验 iOS 再分平台发布。默认 `all` 发布四个公共模块、六个桌面 runtime、两个 Linux KLIB 和两个 iOS KLIB。定向范围和恢复条件见[发布与恢复](.agents/skills/skiko-fork-release/references/publish.md)。
+
+### 验收和客户端
+
+发布凭据使用环境变量 `GITHUB_ACTOR`、`GITHUB_TOKEN` 或用户级 Gradle 属性 `gpr.user`、`gpr.key`。先检查 `status "$version"`。Mac 本地发布后，在同一台 Mac 上执行以下命令，`commit` 为候选包的完整提交号。独立验收已发布的云端版本时省略 `--candidate "$commit"`。
+
+```sh
+python3 -B ci/voxzen_release.py verify "$version" --candidate "$commit"
+# 要求同步 Voxzen 时执行
+python3 -B ci/voxzen_release.py sync "$version" --candidate "$commit" --voxzen /path/to/Voxzen
+```
+
+`sync` 核对远端内容和客户端实际解析到的哈希，再改版本行，不执行 Git 提交或推送。脚本离线测试使用 `python3 -B -m unittest discover -s ci -p 'test_voxzen*.py'`。
 
 ## 上游同步(CMP 升级时)
 
@@ -142,7 +164,6 @@ Voxzen Windows 配置使用 `8M`,其它调用方仍保持默认 `0`。独立预�
 
 ## 已知限制
 
-- **本机编译的 linux runtime 链接本机 glibc**(Arch,较新):本地开发无问题;对外分发的 linux 产物由 `Voxzen Publish` workflow 在 docker `linux-compat` 镜像内构建(旧 glibc 基线),不要用本机 `publishToVoxzenGitHubPackages` 发布对外版本
-- `skiko-awt-runtime-all`(全平台 uber jar)在各作业独立发布时只含本机平台;Voxzen 不使用该产物(CMP 按平台引用 `skiko-awt-runtime-<os>-<arch>`),无需处理
-- Android / Web(wasm)产物未发布;Voxzen 只用桌面 AWT 平台,需要时参考 `publish-dry-run.yml` 的 Android/Web 作业扩展
-- fork 发布的 `skiko-awt` 模块元数据带有指向全部平台 runtime 的严格版本约束(继承上游设计)。自全平台 CI 发布起 6 个桌面 AWT runtime 均可满足;Voxzen `settings.gradle.kts` 中的"未发布模块排除 + `SkikoAwtUnpublishedRuntimeRule`"防御逻辑是为未全平台发布的旧版本(≤ voxzen.2)准备的,确认 GPR 上当前版本全平台齐全后可移除
+- 两条发布路线都在 `linux-compat` 镜像内构建 Linux 产物，保持旧 glibc 基线。直接在发行版上构建的本机产物仅用于开发。
+- `skiko-awt-runtime-all` 只带生成它的主机平台。Voxzen 按平台引用 `skiko-awt-runtime-<os>-<arch>`，验收逐一检查六个 runtime。
+- 本流程不发布 Android 和 Web 产物。桌面构建通过也不能证明 iOS 产物齐全。即使某一台机器可以启动，仍需按对应版本验收整组构件。

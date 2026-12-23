@@ -78,6 +78,7 @@ internal abstract class AbstractArgBuilder : ArgBuilder {
 
 internal abstract class BaseVisualStudioBuildToolsArgBuilder : AbstractArgBuilder() {
     override fun escapePathIfNeeded(file: File): String {
+        if (!Os.isFamily(Os.FAMILY_WINDOWS)) return super.escapePathIfNeeded(file)
         val path = file.absolutePath
             .replace("/", "\\")
             .replace("\\", "\\\\")

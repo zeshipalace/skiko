@@ -169,7 +169,7 @@ private fun SkikoProjectContext.createGenerateRequiredSymbolsTask(
     this.symbolExtractorCommand.set(
         when (targetOs) {
             OS.Android -> project.androidLlvmNm().map { listOf(it) }
-            OS.Windows -> project.provider { listOf(windowsSdkPaths.dumpbin.absolutePath) }
+            OS.Windows -> project.provider { listOf(windowsSdkPaths.dumpbin.path) }
             else -> project.provider { listOf("nm") }
         }
     )
@@ -213,7 +213,11 @@ fun SkikoProjectContext.createCompileJvmBindingsTask(
         error("JDK 17+ is required, but Gradle JVM is ${JavaVersion.current()}. " +
                 "Check JAVA_HOME (CLI) or Gradle settings (Intellij).")
     }
-    val jdkHome = File(System.getProperty("java.home") ?: error("'java.home' is null"))
+    val crossWindows = targetOs == OS.Windows && skiko.windowsCrossRoot != null
+    val jdkHome = if (crossWindows) {
+        File(requireNotNull(System.getenv("SKIKO_WINDOWS_JDK")) { "Set SKIKO_WINDOWS_JDK to an unpacked Windows JDK" })
+            .also { require(it.resolve("include/win32/jni_md.h").isFile) { "Missing Windows JNI headers: $it" } }
+    } else File(System.getProperty("java.home") ?: error("'java.home' is null"))
     dependsOn(skiaJvmBindingsDir)
     buildTargetOS.set(targetOs)
     buildTargetArch.set(targetArch)
@@ -286,7 +290,15 @@ fun SkikoProjectContext.createCompileJvmBindingsTask(
             includeHeadersNonRecursive(skiaDir.resolve("third_party/externals/angle2/include"))
             includeHeadersNonRecursive(skiaDir.resolve("include/gpu"))
             includeHeadersNonRecursive(skiaDir.resolve("src/gpu"))
-            val targetArgs = if (targetArch == Arch.Arm64) arrayOf("/clang:--target=arm64-windows") else arrayOf()
+            val targetArgs = when {
+                crossWindows -> {
+                    compiler.set(windowsSdkPaths.compiler.path)
+                    val machine = if (targetArch == Arch.Arm64) "aarch64" else "x86_64"
+                    arrayOf("--target=$machine-pc-windows-msvc")
+                }
+                targetArch == Arch.Arm64 -> arrayOf("/clang:--target=arm64-windows")
+                else -> emptyArray()
+            }
             osFlags = arrayOf(
                 "/nologo",
                 *buildType.winCompilerFlags,
@@ -436,7 +448,7 @@ fun SkikoProjectContext.configureGenerateSymbolsList(
         this.symbolExtractorCommand.set(
             when (targetOs) {
                 OS.Android -> project.androidLlvmNm().map { listOf(it) }
-                OS.Windows -> project.provider { listOf(windowsSdkPaths.dumpbin.absolutePath) }
+                OS.Windows -> project.provider { listOf(windowsSdkPaths.dumpbin.path) }
                 else -> project.provider { listOf("nm") }
             }
         )
@@ -549,6 +561,7 @@ fun SkikoProjectContext.createLinkJvmBindings(
             }.toTypedArray()
         }
         OS.Windows -> {
+            if (skiko.windowsCrossRoot != null) linker.set(windowsSdkPaths.linker.path)
             libDirs.set(windowsSdkPaths.libDirs)
             osFlags = mutableListOf<String>().apply {
                 addAll(buildType.winLinkerFlags)
