@@ -11,6 +11,7 @@
 
 #include "interop.hh"
 #include "DCompLibrary.h"
+#include "direct3DShaderCache.h"
 
 #include <wrl/client.h>
 #include <d3d12sdklayers.h>
@@ -35,6 +36,7 @@ public:
     HWND hWnd; // Handle of native view.
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
+    std::shared_ptr<Direct3DShaderCache> shaderCache;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     Microsoft::WRL::ComPtr<ID3D12Resource> buffers[BuffersCount];
@@ -860,44 +862,6 @@ extern "C"
         return impl(Flags, riid, ppFactory);
     }
 
-    HRESULT D3DCompile(
-        LPCVOID pSrcData,
-        SIZE_T SrcDataSize,
-        LPCSTR pSourceName,
-        const D3D_SHADER_MACRO *pDefines,
-        ID3DInclude *pInclude,
-        LPCSTR pEntrypoint,
-        LPCSTR pTarget,
-        UINT Flags1,
-        UINT Flags2,
-        ID3DBlob **ppCode,
-        ID3DBlob **ppErrorMsgs)
-    {
-        typedef HRESULT (*D3DCompile_t)(
-            LPCVOID pSrcData,
-            SIZE_T SrcDataSize,
-            LPCSTR pSourceName,
-            const D3D_SHADER_MACRO *pDefines,
-            ID3DInclude *pInclude,
-            LPCSTR pEntrypoint,
-            LPCSTR pTarget,
-            UINT Flags1,
-            UINT Flags2,
-            ID3DBlob **ppCode,
-            ID3DBlob **ppErrorMsgs);
-        static D3DCompile_t impl = nullptr;
-        if (!impl)
-        {
-            auto d3dcompilerdll = LoadLibrary(TEXT("d3dcompiler_47.dll"));
-            if (!d3dcompilerdll)
-                return E_NOTIMPL;
-            impl = (D3DCompile_t)GetProcAddress(d3dcompilerdll, "D3DCompile");
-            if (!impl)
-                return E_NOTIMPL;
-        }
-        return impl(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, pEntrypoint, pTarget, Flags1, Flags2, ppCode, ppErrorMsgs);
-    }
-
     bool isAdapterSupported(JNIEnv *env, jobject renderer, IDXGIAdapter1 *hardwareAdapter) {
         DXGI_ADAPTER_DESC1 desc;
         hardwareAdapter->GetDesc1(&desc);
@@ -963,7 +927,8 @@ extern "C"
 
     JNIEXPORT jlong JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_createDirectXDevice(
         JNIEnv *env, jobject renderer, jlong adapterPtr, jlong contentHandle, jlong compositionTargetHandle,
-        jboolean transparency) {
+        jboolean transparency, jboolean cacheShaders, jboolean logShaderCache,
+        jboolean memoryOnly, jstring shaderBundle, jstring shaderCapture) {
         Microsoft::WRL::ComPtr<IDXGIFactory4> deviceFactory;
         if (!SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&deviceFactory)))) {
             return 0;
@@ -1005,6 +970,18 @@ extern "C"
         d3dDevice->device = device;
         d3dDevice->queue = queue;
         d3dDevice->hWnd = hWnd;
+        if (cacheShaders) {
+            auto path = [env](jstring value) -> std::wstring {
+                if (!value) return {};
+                const auto length = env->GetStringLength(value);
+                std::wstring result(length, L'\0');
+                env->GetStringRegion(value, 0, length, reinterpret_cast<jchar*>(result.data()));
+                return result;
+            };
+            d3dDevice->shaderCache = openDirect3DShaderCache(device.Get(), {
+                logShaderCache != JNI_FALSE, memoryOnly != JNI_FALSE, path(shaderBundle), path(shaderCapture)
+            });
+        }
 
         if (transparency) {
             // Keep input transparency on the AWT content peer. The optional top-level composition target must remain

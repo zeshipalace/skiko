@@ -128,6 +128,7 @@ val coreDependencies: SkikoDependencyScope.() -> Unit = {
             }
 
             windows {
+                    dynamicSystemLibs("bcrypt", "version")
                     staticSkiaLibs("d3d12allocator")
                     // m151 SkSL adopted Chromium's raw_ptr<T> (BackupRefPtr/MiraclePtr), which is
                     // active on Windows (no-op elsewhere). skia.lib now references partition_alloc

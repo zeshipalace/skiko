@@ -68,6 +68,37 @@ $env:PATH = 'C:\Apps\VSBuildTools2022\VC\Tools\Llvm\x64\bin;' + $env:PATH
 .\gradlew.bat -p skiko :publishToMavenLocal '-Pdeploy.release=true'
 ```
 
+### Windows Direct3D 着色器字节码缓存
+
+AWT 的 Direct3D 后端默认使用 [D3D12 Shader Cache Session](https://microsoft.github.io/DirectX-Specs/d3d/ShaderCache.html) 跨进程复用 DXBC。首次遇到新着色器仍会同步编译。缓存由 Windows 管理，磁盘上限 32 MiB，内存上限 4 MiB、512 项。设备不支持 `ID3D12Device9`、缓存不可用或校验失败时继续使用原有编译路径。缓存写入失败不影响当次渲染。
+
+仅缓存 Ganesh 生成的自包含 HLSL，入口为 `main`，目标为 `vs_5_1` 或 `ps_5_1`，使用行主序矩阵。按源代码 SHA-256、着色器阶段和编译标志区分条目。系统编译器 DLL 的文件版本用于缓存失效。只保存字节码和校验值，编译失败时保留编译器诊断。更改键或值的格式时需更换缓存 GUID。私有 JNI 有变化，核心 jar 和 Windows runtime 需成套使用。
+
+在应用 JVM 启动时传入 `-Dskiko.rendering.windows.direct3DShaderCache=false` 可关闭缓存。传入 `-Dskiko.rendering.windows.direct3DShaderCache.log=true` 可在标准错误流中检查会话创建、命中和未命中。用同一构建连续启动两次，分别打开同一个菜单，比较第二次进程首次打开时的命中情况。
+
+#### 随应用分发 DXBC
+
+应用可以用下面的 JVM 属性预置着色器，所有路径都是本机文件路径。在初始化第一个 Direct3D 窗口之前设置。默认不加载预置包，也不采集。
+
+| 属性后缀（前缀均为 `skiko.rendering.windows.direct3DShaderCache.`） | 用途 |
+| --- | --- |
+| `bundle` | 指向应用分发的只读 `.skdxbc` 文件。预置包优先，未命中再查系统会话和调用编译器。无需 `ID3D12Device9` 也能使用预置包。 |
+| `capture` | 开发时指定一个新文件，父目录必须存在。跳过预置包和磁盘缓存，每个键仅记录一次成功编译结果。文件已存在时拒绝覆盖。 |
+| `memoryOnly=true` | 用进程内会话代替磁盘会话，保留预置包，便于在新进程验证冷启动。 |
+| `log=true` | 输出预置条目数、会话模式和每次请求的来源。`bundle` 表示随包命中，`hit` 表示会话命中，`miss` 表示需要编译。 |
+
+用与发布版相同的渲染依赖和设置采集，走完目标界面后正常退出再打包。只分发自己生成、验证过的包。文件校验用于检测损坏，不能证明文件来源。升级 Skia、改变着色器或改变渲染配置后，检查命中率并根据需要重新采集。磁盘会话使用本机编译器版本区分，分发包按 Shader Model 5.1 目标、入口、源码和编译标志匹配，不绑定采集机器的系统 DLL 版本。
+
+`SKDXBC01` 格式由 8 字节 ASCII 文件头和连续记录组成，整数均为小端。每条记录包含 32 字节 SHA-256 校验值，后面是参与校验的键、4 字节长度和 DXBC。键包含 HLSL 的 32 字节 SHA-256、4 字节阶段（`v` 或 `p` 的 ASCII 值）和 4 字节编译标志。单条字节码最多 1 MiB，整包最多 16 MiB、4096 项。解析失败时跳过整包，继续正常渲染。改变目标、入口或格式要升级文件头。
+
+在 x64 Developer PowerShell 中，从仓库根目录运行独立的原生回归测试。测试使用临时文件和内存会话，覆盖预置包采集与读取、并发命中、编译失败和损坏条目的回退。
+
+```powershell
+clang-cl /nologo /EHsc /std:c++20 /DSK_DIRECT3D skiko\src\awtTest\cpp\windows\direct3DShaderCacheTest.cc `
+    "/Fo$env:TEMP\skikoShaderTest.obj" "/Fe$env:TEMP\skikoShaderTest.exe" /link d3d12.lib bcrypt.lib version.lib
+if ($LASTEXITCODE -eq 0) { & "$env:TEMP\skikoShaderTest.exe" }
+```
+
 ### Direct3D 堆分配配置(voxzen.22)
 
 `skiko.rendering.windows.direct3DHeapBlockSize` 可以设置 D3D12MA 的首选堆块大小,默认 `0` 完整保留 Skia 的默认分配器。非零值只调整底层 suballocation 粒度,不改变 Skia 的资源引用计数、GPU fence 或纹理逐出策略,没有定时扫描。允许 `1M` 至 `256M` 的 2 次幂,例如 `16M`。

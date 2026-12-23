@@ -21,6 +21,16 @@ internal class Direct3DRenderer(
     private val properties: SkiaLayerProperties
 ) : AwtRenderer(layer, analytics, GraphicsApi.DIRECT3D) {
 
+    // D3DCompile has no device parameter, so all windows share one cache policy.
+    private companion object {
+        private const val SHADER_CACHE = "skiko.rendering.windows.direct3DShaderCache"
+        val shaderCacheEnabled = System.getProperty(SHADER_CACHE, "true").toBoolean()
+        val shaderCacheLogging = System.getProperty("$SHADER_CACHE.log").toBoolean()
+        val shaderCacheMemoryOnly = System.getProperty("$SHADER_CACHE.memoryOnly").toBoolean()
+        val shaderBundle = System.getProperty("$SHADER_CACHE.bundle")
+        val shaderCapture = System.getProperty("$SHADER_CACHE.capture")
+    }
+
     private var drawLock = Any()
     private var isSwapChainInitialized = false
     private val synchronousLiveResizeRequested =
@@ -67,7 +77,12 @@ internal class Direct3DRenderer(
             adapter,
             layer.contentHandle,
             compositionTargetHandle,
-            layer.transparency
+            layer.transparency,
+            cacheShaders = shaderCacheEnabled,
+            logShaderCache = shaderCacheLogging,
+            memoryOnly = shaderCacheMemoryOnly,
+            shaderBundle = shaderBundle,
+            shaderCapture = shaderCapture
         )
             .takeIf { it != 0L } ?: throw RenderException("Failed to create DirectX12 device.")
 
@@ -624,7 +639,12 @@ internal class Direct3DRenderer(
         adapter: Long,
         contentHandle: Long,
         compositionTargetHandle: Long,
-        transparency: Boolean
+        transparency: Boolean,
+        cacheShaders: Boolean,
+        logShaderCache: Boolean,
+        memoryOnly: Boolean,
+        shaderBundle: String?,
+        shaderCapture: String?
     ): Long
     private external fun makeDirectXContext(
         adapter: Long,
