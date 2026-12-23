@@ -65,6 +65,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(":publishSkikoJvmRuntimeWindowsArm64PublicationToBuildRepoRepository",
                       builds["windows-arm64"])
 
+    def test_local_root_metadata_only_advertises_release_native_targets(self):
+        builds = dict(builder.commands("/xwin"))
+        root = builds["linux-x64"]
+        ios = {"-Pskiko.native.ios.arm64.enabled=true",
+               "-Pskiko.native.ios.simulatorArm64.enabled=true"}
+        self.assertEqual({arg for arg in builds["ios"] if arg.startswith("-Pskiko.native.")}, ios)
+        self.assertEqual({arg for arg in root if arg.startswith("-Pskiko.native.")},
+                         ios | {"-Pskiko.native.linux.enabled=true"})
+        self.assertIn(":publishToBuildRepo", root)
+        excluded = {root[i + 1] for i, arg in enumerate(root) if arg == "-x"}
+        self.assertEqual(excluded, {":publishIosArm64PublicationToBuildRepoRepository",
+                                    ":publishIosSimulatorArm64PublicationToBuildRepoRepository"})
+        self.assertEqual(excluded, {arg for arg in builds["ios"] if arg.startswith(":publish")})
+
     def test_docker_runs_both_architectures_without_credentials_or_android(self):
         for target, arch in (("linux-x64", "amd64"), ("linux-arm64", "arm64")):
             with patch.object(builder, "run") as runner:

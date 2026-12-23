@@ -13,6 +13,8 @@ from voxzen_packages import APPLE, IOS, RUNTIME, PATH, require, staged
 ROOT = Path(__file__).resolve().parents[1]
 GRADLE = ["./gradlew", "-p", "skiko", "--no-daemon", "--stacktrace",
           "-Pdeploy.release=true", "-Pskiko.awt.enabled=true"]
+IOS_FLAGS = ["-Pskiko.native.ios.arm64.enabled=true",
+             "-Pskiko.native.ios.simulatorArm64.enabled=true"]
 IOS_TASKS = ["IosArm64", "IosSimulatorArm64"]
 
 
@@ -29,17 +31,15 @@ def publication(name):
 
 
 def commands(sdk):
-    yield "ios", GRADLE + ["-Pskiko.native.ios.arm64.enabled=true",
-                            "-Pskiko.native.ios.simulatorArm64.enabled=true",
-                            *map(publication, IOS_TASKS)]
+    yield "ios", GRADLE + [*IOS_FLAGS, *map(publication, IOS_TASKS)]
     for target in ("macos", "windows", "linux"):
         for arch in ("x64", "arm64"):
             args = GRADLE + [f"-Pskiko.arch={arch}"]
             if target == "windows":
                 args.append(f"-Pskiko.windows.crossRoot={sdk}")
             if target == "linux" and arch == "x64":
-                # Match the CI root publication. KMP metadata must expose the iOS variants.
-                args.extend(["-Pskiko.native.enabled=true", ":publishToBuildRepo"])
+                # Root metadata must reference only the shipped KLIBs. Xcode builds the iOS pair.
+                args.extend(["-Pskiko.native.linux.enabled=true", *IOS_FLAGS, ":publishToBuildRepo"])
                 for ios in IOS_TASKS:
                     args.extend(["-x", publication(ios)])
             else:
